@@ -1660,11 +1660,15 @@ mod window_mapped_default_tests {
         // Unset: 80% / queue_line normally, relaxing to 90% when shared >= 70%.
         assert!(!super::window_mapped_fits_budget([1000, 850, 1000, 500], 0, 900, None));
         assert!(super::window_mapped_fits_budget([1000, 850, 1000, 750], 0, 900, None));
-        // Shared pressure idle eviction thresholds.
+        // Shared pressure idle eviction thresholds and small-RAM auto-enable.
         assert_eq!(super::shared_pressure_idle_ms(Some([1000, 500, 1000, 650])), None);
         assert_eq!(super::shared_pressure_idle_ms(Some([1000, 500, 1000, 720])), Some(5_000));
         assert_eq!(super::shared_pressure_idle_ms(Some([1000, 500, 1000, 820])), Some(2_000));
         assert_eq!(super::shared_pressure_idle_ms(Some([1000, 500, 1000, 900])), Some(500));
+        assert!(super::shared_pressure_idle_enabled(None, true));
+        assert!(!super::shared_pressure_idle_enabled(None, false));
+        assert!(!super::shared_pressure_idle_enabled(Some("0"), true));
+        assert!(super::shared_pressure_idle_enabled(Some("1"), false));
     }
 }
 
@@ -1716,6 +1720,27 @@ fn window_mapped_fits_budget(video: [u64; 4], size: u64, queue_line: u64, explic
 fn shared_pressure() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_SHARED_PRESSURE").is_some_and(|v| v == "1"))
+}
+
+/// Whether shared-GPU-memory pressure tightens loose-window idle eviction in
+/// [`let_go_idle`]: on by default on small-RAM hosts (`< 24 GiB`, where 30+
+/// minute sessions otherwise grow `DARNER_PAGE_BUFFERS=3` heaps in PC RAM past
+/// 3-4.8 GiB), opt-out with `DARNER_SHARED_PRESSURE=0`, opt-in on larger hosts
+/// with `DARNER_SHARED_PRESSURE=1`.
+fn shared_pressure_idle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("DARNER_SHARED_PRESSURE").ok();
+        shared_pressure_idle_enabled(env.as_deref(), crate::residency::small_host_ram())
+    })
+}
+
+fn shared_pressure_idle_enabled(env: Option<&str>, small_ram: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => small_ram,
+    }
 }
 
 /// Tightens loose-window idle eviction as DXGI shared GPU memory fills on
@@ -7856,7 +7881,7 @@ pub(crate) fn let_go_idle() {
         // (Measured on the sweep's thread, `crate::host::sweeper`.)
         let held = std::time::Instant::now();
         let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        if shared_pressure()
+        if shared_pressure_idle()
             && let Some(shared_ms) = shared_pressure_idle_ms(host().and_then(|h| h.video_memory()))
         {
             idle_ms = idle_ms.min(shared_ms);
