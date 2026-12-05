@@ -1147,8 +1147,10 @@ void main() {
                 warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, h_batch_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(4, d_batch_gpu);
-                let constants = [SKEW, size as u32, job_base_entries * 8, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootUnorderedAccessView(5, d_batch_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(6, d_batch_gpu);
+                let constants = [SKEW, size as u32, job_base_entries * 8, mode, 0, 0, 0];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                 warp.list.Dispatch(pairs.len() as u32, 1, 1);
             }
             warp.submit_and_wait();
@@ -1173,6 +1175,47 @@ void main() {
         run_both(&mut warp, scattered, 1);
         run_both(&mut warp, scattered, 2);
         run_both(&mut warp, scattered, 2);
+
+        // Mode 6 (compare + store + capture): batched capture copies differing pieces identically.
+        const SLOT_BYTES: usize = 65600;
+        let (_slots, slots_ptr, slots_gpu) = warp.shared_buffer(256);
+        let (_cap, cap_ptr, cap_gpu) = warp.shared_buffer((SLOT_BYTES * 4) as u64);
+        // SAFETY: inside `now_ptr`, `slots_ptr`, `jobs_ptr`.
+        unsafe {
+            now_ptr.add(2 * PIECE - SKEW as usize + 91).write_volatile(0x99);
+            slots_ptr.cast::<u32>().add(16).write_volatile(0); // counter at byte offset 64
+            for slot in 0..8usize {
+                slots_ptr.cast::<u32>().add(slot).write_volatile(0xCAFE_BABE);
+            }
+            for (i, &(piece, out_slot)) in scattered.iter().enumerate() {
+                jobs_ptr
+                    .cast::<[u32; 2]>()
+                    .add(job_base_entries as usize + i)
+                    .write_volatile([piece, out_slot * 4]);
+            }
+            warp.list.SetComputeRootSignature(&batch.root);
+            warp.list.SetPipelineState(&batch.pso);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, h_batch_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(4, d_batch_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(5, slots_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(6, cap_gpu);
+            let constants = [SKEW, size as u32, job_base_entries * 8, 6, 64, 1, 2];
+            warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            warp.list.Dispatch(scattered.len() as u32, 1, 1);
+        }
+        warp.submit_and_wait();
+        // SAFETY: GPU completed the batched capture dispatch.
+        unsafe {
+            let counter = slots_ptr.cast::<u32>().add(16).read_volatile();
+            assert_eq!(counter, 1, "exactly one piece changed for batched capture");
+            let slot = slots_ptr.cast::<u32>().add(0).read_volatile();
+            assert_eq!(slot, 2, "base=1, n=0 => slot base + n + 1 = 2");
+            let captured = std::slice::from_raw_parts(cap_ptr.add((slot as usize - 1) * SLOT_BYTES).cast_const(), PIECE);
+            let expected = std::slice::from_raw_parts(now_ptr.add(2 * PIECE - SKEW as usize).cast_const(), PIECE);
+            assert_eq!(captured, expected, "batched captured piece bytes must match");
+        }
     }
 
     /// Told 4 as well (`host::land_capture`), the compare copies each piece it

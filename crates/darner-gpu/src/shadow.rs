@@ -1142,6 +1142,15 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// submission looked at every copy (some 3,900 in the first gameplay area,
 /// about 28 submissions a frame) to find the few dozen with changes.
 static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Lock-free hint set under [`TOUCHED`] whenever a copy is pushed and cleared
+/// under [`TOUCHED`] when [`card_dirty`] drains it.
+static TOUCHED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn push_touched(me: std::sync::Weak<Shadow>) {
+    let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    touched.push(me);
+    TOUCHED_ANY.store(true, Ordering::Release);
+}
 
 /// `shadow`, just made with a card side, is noted among the copies in the
 /// card's memory; the copies let go are dropped from the list once it has
@@ -2075,13 +2084,39 @@ impl SentRuns {
 /// card (`Shadow::pages_map`, by the thread that sends it). Their ranges are what
 /// `crate::pagebuf::Paged::admit` made of the changed offsets.
 pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<(Arc<Shadow>, crate::pagebuf::Plan)>) {
-    let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
+    if !TOUCHED_ANY.load(Ordering::Acquire) {
+        return (Vec::new(), Vec::new());
+    }
+    thread_local! {
+        static TOUCHED_SCRATCH: std::cell::Cell<Vec<std::sync::Weak<Shadow>>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    struct TouchedGuard(Vec<std::sync::Weak<Shadow>>);
+    impl Drop for TouchedGuard {
+        fn drop(&mut self) {
+            self.0.clear();
+            if self.0.capacity() <= 4096 {
+                TOUCHED_SCRATCH.with(|c| c.set(std::mem::take(&mut self.0)));
+            }
+        }
+    }
+    let mut touched = TouchedGuard(TOUCHED_SCRATCH.with(|c| c.take()));
+    {
+        let mut guard = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+        TOUCHED_ANY.store(false, Ordering::Release);
+        if guard.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        std::mem::swap(&mut *guard, &mut touched.0);
+    }
+    if touched.0.len() > 1 {
+        touched.0.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
+        touched.0.dedup_by(|a, b| a.ptr_eq(b));
+    }
+    let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::with_capacity(touched.0.len());
     let mut pages: Vec<(Arc<Shadow>, crate::pagebuf::Plan)> = Vec::new();
-    let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
-    touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
-    touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    for weak in touched {
+    let relay_on = relay();
+    for weak in touched.0.drain(..) {
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
@@ -2092,10 +2127,16 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
+            .and_then(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let mut ranges = joined(std::mem::take(&mut *dirty));
-                if let Some(seen) = &c.seen {
+                let mut ranges = if dirty.is_empty() {
+                    Vec::new()
+                } else {
+                    joined(std::mem::take(&mut *dirty))
+                };
+                if !ranges.is_empty()
+                    && let Some(seen) = &c.seen
+                {
                     // SAFETY: the CPU's side, mapped for the card side's size.
                     unsafe { seen.sent(&ranges, shadow.data) };
                 }
@@ -2118,17 +2159,18 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                         pages.push((shadow.clone(), plan));
                     }
                 }
+                if ranges.is_empty() && !planned {
+                    return None;
+                }
                 let ranges = Arc::new(ranges);
-                if relay() {
+                if relay_on && !ranges.is_empty() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
                     sent.note_joined(sent_as, Arc::clone(&ranges));
                 }
-                ranges
+                Some(ranges)
             });
-        if let Some(ranges) = ranges
-            && (!ranges.is_empty() || planned)
-        {
+        if let Some(ranges) = ranges {
             #[cfg(feature = "diagnostics")]
             for &(a, b) in ranges.iter() {
                 crate::backing::sent(shadow.start as usize + a, b - a);
@@ -8279,7 +8321,7 @@ impl Shadow {
             && !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
         {
-            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+            push_touched(me.clone());
         }
     }
 
@@ -9441,7 +9483,7 @@ impl Shadow {
                 if !card.touched.swap(true, Ordering::AcqRel)
                     && let Some(me) = card.me.get()
                 {
-                    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+                    push_touched(me.clone());
                 }
             }
             drop(before);
@@ -10730,7 +10772,7 @@ impl Shadow {
         if !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
         {
-            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+            push_touched(me.clone());
         }
     }
 
@@ -10870,7 +10912,7 @@ impl Shadow {
                     && !card.touched.swap(true, Ordering::AcqRel)
                     && let Some(me) = card.me.get()
                 {
-                    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+                    push_touched(me.clone());
                 }
                 true
             }
@@ -15265,5 +15307,18 @@ mod hot_window_tests {
         assert_eq!(top.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0x4000, 0x2000]);
         let (_, one) = hot_table(&rows, 1);
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn card_dirty_empty_fast_path_and_dead_weak_drain() {
+        let _ = card_dirty(0);
+        assert!(!TOUCHED_ANY.load(Ordering::Acquire));
+        let (out, pages) = card_dirty(1);
+        assert!(out.is_empty() && pages.is_empty());
+        push_touched(std::sync::Weak::new());
+        assert!(TOUCHED_ANY.load(Ordering::Acquire));
+        let (out, pages) = card_dirty(2);
+        assert!(out.is_empty() && pages.is_empty());
+        assert!(!TOUCHED_ANY.load(Ordering::Acquire));
     }
 }
