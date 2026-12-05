@@ -573,7 +573,7 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
         ));
     }
 
-    let preset = if rows.as_slice() == base_rows {
+    let preset = if rows.as_slice() == base_rows || (tier == Tier::T0 && rtx.is_some()) {
         base
     } else {
         "custom"
@@ -1557,7 +1557,7 @@ mod tests {
         only_f1_rows(&rec);
         assert_eq!(
             (rec.tier, rec.base, rec.preset),
-            (Tier::T0, "ultra", "custom")
+            (Tier::T0, "ultra", "ultra")
         );
         assert_eq!(
             (rec.get(CONSOLE), rec.get(S_RES), rec.get(DLSS)),
