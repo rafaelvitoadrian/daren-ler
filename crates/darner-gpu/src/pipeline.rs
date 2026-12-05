@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// A pixel program's part in a mirror's view ([`crate::mirror`]).
     #[cfg(windows)]
     pub(crate) mirror: Option<crate::mirror::Part>,
+    /// Whether this shader is one of the title's decoration bake programs
+    /// (`crate::draw::is_bake_hash`).
+    #[cfg(windows)]
+    pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// A pixel shader translated for draws under the console's sample mask
@@ -119,16 +123,21 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
             #[cfg(windows)]
-            crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
+            crate::cardmeter::name_shader(&hash, bytes);
+            #[cfg(windows)]
+            let bake = crate::draw::is_bake_hash(&hash);
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
+                #[cfg(windows)]
+                bake,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -235,6 +244,7 @@ impl Shader {
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
+                    bake: false,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -543,6 +553,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Whether any shader stage is one of the title's decoration bake programs.
+    #[cfg(windows)]
+    bake: bool,
     /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
     trace_creation: u64,
@@ -635,12 +648,12 @@ impl Pipeline {
     }
 }
 
-/// Whether one of the containers of the title pipeline `this` is one `f`
-/// picks (false for none bound). Known at the call, before any host
-/// pipeline is made.
+/// Whether any shader of title pipeline `this` is a decoration bake program
+/// (false for none bound). Known at the call, before any host pipeline is made.
 #[cfg(windows)]
-pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
-    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+#[inline]
+pub(crate) fn is_bake(this: This) -> bool {
+    !this.is_null() && pipeline(this).bake
 }
 
 /// A frame reached our window (`DARNER_HELD_FRAME_MS`).
@@ -806,6 +819,8 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let bake = shaders.iter().any(|s| s.bake);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -817,6 +832,8 @@ fn hand_out(
         masked_noted: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        bake,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]

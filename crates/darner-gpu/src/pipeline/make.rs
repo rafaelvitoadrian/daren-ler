@@ -2443,6 +2443,8 @@ mod tests {
                 #[cfg(windows)]
                 mirror: None,
                 #[cfg(windows)]
+                bake: false,
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
@@ -2835,6 +2837,8 @@ mod tests {
                 #[cfg(windows)]
                 mirror: None,
                 #[cfg(windows)]
+                bake: false,
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
@@ -3222,6 +3226,7 @@ mod tests {
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
+                bake: false,
                 translated: OnceLock::from(None),
                 masked: false,
                 masked_twin: OnceLock::new(),
@@ -3345,6 +3350,7 @@ mod tests {
                 container: Vec::new(),
                 ambient: None,
                 mirror: None,
+                bake: crate::draw::is_bake_hash(hash),
                 // (Taken as not translatable: a worker that takes one here
                 // refuses it at once, translating nothing.)
                 translated: OnceLock::from(None),
