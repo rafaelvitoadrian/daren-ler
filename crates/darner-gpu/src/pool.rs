@@ -149,10 +149,11 @@ pub(crate) fn trim_on() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("DARNER_POOL_TRIM");
         if on {
+            let target = card_target_explicit().map_or_else(|| "90% of budget".to_owned(), |b| format!("{} MB", b >> 20));
             tracing::info!(
                 block_mb = TRIM_BLOCK >> 20,
                 idle_ms = trim_ms(),
-                card_target_mb = card_target() >> 20,
+                card_target = %target,
                 "pools give memory back: staging and buffer blocks of 16 MiB, their empty ones kept only while they grew lately, no \
                  empty texture block over the card's target (DARNER_POOL_TRIM=1)"
             );
@@ -178,18 +179,48 @@ fn trim_ms() -> u64 {
     })
 }
 
-/// The card's memory above which no empty texture block is kept
-/// (`DARNER_POOL_TRIM_CARD_MB`, else 10,000 MB).
-fn card_target() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Fallback card target (10,000 MiB) when neither `DARNER_POOL_TRIM_CARD_MB`
+/// nor the adapter's DXGI budget is known.
+const TRIM_CARD_FALLBACK_MB: u64 = 10_000;
+
+/// Explicit `DARNER_POOL_TRIM_CARD_MB` in bytes, if set.
+fn card_target_explicit() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("DARNER_POOL_TRIM_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000) << 20
+        std::env::var("DARNER_POOL_TRIM_CARD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
     })
 }
 
-/// Whether the process uses more of the card's own memory than [`card_target`].
+/// The card's memory above which no empty texture block is kept for a card
+/// budget of `budget` bytes (0: unknown) and optional explicit override
+/// `explicit` (`DARNER_POOL_TRIM_CARD_MB`): the override if given; else nine
+/// tenths of `budget` (matching [`park_target_with`]'s default 90%), or
+/// [`TRIM_CARD_FALLBACK_MB`] while `budget` is unknown.
+///
+/// Previously this compared against a fixed 10,000 MiB whatever the card, so
+/// `DARNER_POOL_TRIM=1` and `DARNER_TEXTURE_QUALITY` below full never let
+/// empty texture blocks go on 4-8 GB GPUs and trimmed them early at 10 GB on
+/// 16-32 GB GPUs.
+fn card_target_of(budget: u64, explicit: Option<u64>) -> u64 {
+    if let Some(bytes) = explicit {
+        return bytes;
+    }
+    if budget == 0 {
+        return TRIM_CARD_FALLBACK_MB << 20;
+    }
+    (u128::from(budget) * 90 / 100) as u64
+}
+
+/// Whether the process uses more of the card's own memory than its trim target.
 fn card_over_target(memory: Option<[u64; 4]>) -> bool {
-    memory.is_some_and(|[_, used, ..]| used > card_target())
+    card_over_target_with(memory, card_target_explicit())
+}
+
+fn card_over_target_with(memory: Option<[u64; 4]>, explicit: Option<u64>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| used > card_target_of(budget, explicit))
 }
 
 /// The empty blocks `pool` keeps now of the `limit` the rules give
@@ -3635,9 +3666,39 @@ mod tests {
 
     #[test]
     fn the_card_over_its_target_keeps_no_empty_texture_block() {
+        const MB: u64 = 1 << 20;
         assert!(!card_over_target(None));
-        assert!(!card_over_target(Some([12 << 30, card_target(), 0, 0])));
-        assert!(card_over_target(Some([12 << 30, card_target() + 1, 0, 0])));
+        assert!(!card_over_target_with(None, None));
+        // Small cards (6 GB laptop planned budget 4,604 MB, 8 GB card 7,200 MB) scale to 90% of budget.
+        let laptop_6g = 4604 * MB;
+        let laptop_target = card_target_of(laptop_6g, None);
+        assert_eq!(laptop_target, (u128::from(laptop_6g) * 90 / 100) as u64);
+        assert!(!card_over_target_with(Some([laptop_6g, laptop_target, 0, 0]), None));
+        assert!(card_over_target_with(Some([laptop_6g, laptop_target + 1, 0, 0]), None));
+        let card_8g = 7200 * MB;
+        assert_eq!(card_target_of(card_8g, None), 6480 * MB);
+        assert!(!card_over_target_with(Some([card_8g, 6480 * MB, 0, 0]), None));
+        assert!(card_over_target_with(Some([card_8g, 6481 * MB, 0, 0]), None));
+        // Larger cards (16 GB: 15,200 MB budget) do not trim early at 10,000 MB.
+        let card_16g = 15_200 * MB;
+        assert_eq!(card_target_of(card_16g, None), 13_680 * MB);
+        assert!(!card_over_target_with(Some([card_16g, 10_500 * MB, 0, 0]), None));
+        assert!(card_over_target_with(Some([card_16g, 13_681 * MB, 0, 0]), None));
+        // Unknown budget falls back to 10,000 MB.
+        let fallback = TRIM_CARD_FALLBACK_MB * MB;
+        assert_eq!(card_target_of(0, None), fallback);
+        assert!(!card_over_target_with(Some([0, fallback, 0, 0]), None));
+        assert!(card_over_target_with(Some([0, fallback + 1, 0, 0]), None));
+        // Explicit DARNER_POOL_TRIM_CARD_MB always wins (including 0).
+        assert_eq!(card_target_of(laptop_6g, Some(3000 * MB)), 3000 * MB);
+        assert!(card_over_target_with(Some([laptop_6g, 3001 * MB, 0, 0]), Some(3000 * MB)));
+        assert!(!card_over_target_with(Some([card_16g, 3000 * MB, 0, 0]), Some(3000 * MB)));
+        assert!(card_over_target_with(Some([laptop_6g, 1, 0, 0]), Some(0)));
+        assert!(!card_over_target_with(Some([laptop_6g, 0, 0, 0]), Some(0)));
+        // Default env wrapper matches card_target_of for the current environment.
+        let target_12g = card_target_of(12 << 30, card_target_explicit());
+        assert!(!card_over_target(Some([12 << 30, target_12g, 0, 0])));
+        assert!(card_over_target(Some([12 << 30, target_12g + 1, 0, 0])));
     }
 
     #[test]
