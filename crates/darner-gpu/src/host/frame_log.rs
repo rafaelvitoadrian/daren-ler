@@ -223,7 +223,7 @@ fn sample(bench: &Bench, host_row: u64, present: u64) -> Row {
         r.set(C::VramBudgetMb, budget);
         r.set(C::SharedUsedMb, shared_used);
         r.set(C::SharedBudgetMb, shared_budget);
-        let capped = super::vram_budget_cap().map_or(budget, |cap| budget.min(cap));
+        let capped = super::planned_budget(budget, super::vram_budget_cap(), super::small_card_headroom());
         r.set_opt(C::TexLineMb, crate::resource::bench_texture_line(capped));
     }
     // The room test's last asking, when it is fresh: its answer, and what
