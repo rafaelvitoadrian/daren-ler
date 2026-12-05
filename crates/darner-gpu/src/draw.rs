@@ -526,10 +526,16 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
+/// Whether a 16-hex shader hash is a program of the title's decoration bake.
+#[inline]
+pub(crate) fn is_bake_hash(hash: &str) -> bool {
+    BAKE_PIXEL_SHADERS.contains(&hash) || BAKE_GEOMETRY_SHADERS.contains(&hash)
+}
+
 /// Whether `shader` is a program of the title's decoration bake.
+#[inline]
 fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
-    let h = shader.hash.as_str();
-    BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+    shader.bake
 }
 
 /// Whether a draw with the title pipeline `pipeline` bound gets the pass of
@@ -537,8 +543,9 @@ fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
 /// written-down lists (`crate::list::thin`) translate such draws at the
 /// title's call. The bakes [`State::is_bake_draw`] finds by their targets
 /// alone are not known at the bind.
+#[inline]
 pub(crate) fn bake_pipeline(pipeline: This) -> bool {
-    early_budgets().1 > 0 && crate::pipeline::shaders_any(pipeline, bake_shader)
+    early_budgets().1 > 0 && crate::pipeline::is_bake(pipeline)
 }
 
 /// Since the start: early runs of the texture pass, and those of them
@@ -787,6 +794,17 @@ pub(crate) struct State {
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
     host_rests: u64,
+    /// `(list.epoch(), shadow::changes())` at which `host_vb_valid` and
+    /// `host_vb_views` were resolved and bound onto the current host list.
+    host_vb_at: (u64, u64),
+    /// Bitmask of IA vertex buffer slots currently resolved (non-window
+    /// copies), refreshed, and bound on the host list at `host_vb_at`.
+    host_vb_valid: u32,
+    /// Cached host vertex buffer views for slots set in `host_vb_valid`.
+    host_vb_views: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    /// Cached `(list.epoch(), shadow::changes(), IndexView)` when the current
+    /// non-window index buffer is already refreshed and bound on the host list.
+    host_ib: Option<(u64, u64, IndexView)>,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -2261,6 +2279,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_vb_valid = 0;
+        self.host_ib = None;
         self.fresh_tables.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2306,6 +2326,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_vb_valid = 0;
+        self.host_ib = None;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2434,9 +2456,13 @@ impl State {
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         let mut changed = false;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                changed |= *slot != *v;
+            let idx = start as usize + i;
+            if let Some(slot) = self.vertex.get_mut(idx)
+                && *slot != *v
+            {
+                changed = true;
                 *slot = *v;
+                self.host_vb_valid &= !(1u32 << idx);
             }
         }
         self.rebound(OTHERS, changed);
@@ -2444,16 +2470,23 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            changed |= *slot != VertexView::default();
-            *slot = VertexView::default();
+        for (idx, slot) in self.vertex.iter_mut().enumerate().skip(start as usize).take(count as usize) {
+            if *slot != VertexView::default() {
+                changed = true;
+                *slot = VertexView::default();
+                self.host_vb_valid &= !(1u32 << idx);
+            }
         }
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
+        let changed = self.index != index;
+        if changed {
+            self.host_ib = None;
+        }
+        self.rebound(OTHERS, changed);
         self.index = index;
     }
 
@@ -2628,6 +2661,8 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_vb_valid = 0;
+        self.host_ib = None;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2885,11 +2920,12 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    /// Resolves the bound title pipeline once (sample-masked variant when
+    /// active, else the plain host pipeline).
+    fn resolved_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
         // Under a sample mask: the pipeline whose pixel shader discards the
         // pixels it leaves out, once made (the plain one meanwhile).
@@ -2898,9 +2934,19 @@ impl State {
             .pixel_mask()
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
-        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
+        masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This))
+    }
+
+    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let Some(p) = self.resolved_pipeline() else {
             return false;
         };
+        self.prepare_with(list, p, indexed, mesh)
+    }
+
+    /// [`State::prepare_for`] with the bound host pipeline already resolved.
+    fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         // The tracking of what the host list already has (`host_roots` and the
         // rest) is valid for one recording of one host list: another list, or
         // the same list after a reset began a new recording, has none of it
@@ -2935,46 +2981,81 @@ impl State {
             return false;
         }
         let l = &list.list;
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        // Vertex and index buffers the input layout reads. Within one list
+        // epoch and buffer-table generation, already-resolved non-window
+        // views stay refreshed and bound on the host list until changed.
+        let cache_ok = !cfg!(feature = "diagnostics") && !crate::winreads::on() && !crate::pagemap::on();
+        let at = if p.slots != 0 || indexed {
+            (list.epoch(), crate::shadow::changes())
+        } else {
+            (0, 0)
+        };
+        if p.slots != 0 {
+            if !cache_ok || self.host_vb_at != at {
+                self.host_vb_valid = 0;
+                self.host_vb_at = at;
             }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
-            }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
-        }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
+            if (self.host_vb_valid & p.slots) != p.slots {
+                let count = (32 - p.slots.leading_zeros()) as usize;
+                let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                // Keep already-bound valid slots below `count` intact so later
+                // draws reading them still see them bound on the host list.
+                let below_mask = !0u32 >> (32 - count as u32);
+                let mut valid_below = self.host_vb_valid & below_mask;
+                while valid_below != 0 {
+                    let slot = valid_below.trailing_zeros() as usize;
+                    valid_below &= valid_below - 1;
+                    views[slot] = self.host_vb_views[slot];
+                }
+                let mut missing = p.slots & !self.host_vb_valid;
+                while missing != 0 {
+                    let slot = missing.trailing_zeros() as usize;
+                    missing &= missing - 1;
+                    let v = self.vertex[slot];
+                    if v.address == 0 || v.size == 0 {
+                        if cache_ok {
+                            self.host_vb_views[slot] = D3D12_VERTEX_BUFFER_VIEW::default();
+                            self.host_vb_valid |= 1u32 << slot;
+                        }
+                        continue;
+                    }
+                    let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                        continue;
+                    };
+                    shadow.refresh(list, v.address, u64::from(v.size));
+                    let view = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                        StrideInBytes: v.stride,
+                    };
+                    views[slot] = view;
+                    if cache_ok && !shadow.is_window() {
+                        self.host_vb_views[slot] = view;
+                        self.host_vb_valid |= 1u32 << slot;
+                    }
+                }
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                }
             }
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                Format: DXGI_FORMAT(v.format as i32),
-            };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !cache_ok || self.host_ib != Some((at.0, at.1, v)) {
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                let view = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    Format: DXGI_FORMAT(v.format as i32),
+                };
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_ib = (cache_ok && !shadow.is_window()).then_some((at.0, at.1, v));
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
@@ -3038,6 +3119,8 @@ impl State {
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
+            self.host_vb_valid = 0;
+            self.host_ib = None;
         }
     }
 
@@ -7162,13 +7245,16 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::streamline::hudless_wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
+        let pipeline = self.resolved_pipeline();
+        if crate::streamline::hudless_wanted()
+            && let Some(p) = pipeline
+        {
+            self.before_shown_target(list, p, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
+        let ready = pipeline.is_some_and(|p| self.prepare_with(list, p, false, false));
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let rects = self.topology == RECTANGLES && !pipeline.is_some_and(|p| p.rects);
         let expanded = if rects {
             (vertices / 3).checked_mul(6)
         } else {
@@ -7176,7 +7262,7 @@ impl State {
         };
         let ran = ready
             && expanded.is_some()
-            && (!rects || self.rectangles(list, vertices, first));
+            && (!rects || pipeline.is_some_and(|p| self.rectangles(list, p, vertices, first)));
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -7201,7 +7287,7 @@ impl State {
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(pipeline);
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -7220,26 +7306,17 @@ impl State {
     /// triangle, one instance (the composite's shape). Only copies and
     /// barriers are recorded; the target is moved back to a render target by
     /// the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    fn before_shown_target(&self, list: &HostList, p: &HostPipeline, triangle: bool) {
         if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return;
-        };
         if p.compute || p.mesh {
             return;
         }
         crate::streamline::before_target_draw(list, target as This, p, triangle);
-    }
-
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
     /// With a 1440p output (`DARNER_NATIVE_1440P=1`, set by the runner when
@@ -7300,10 +7377,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    fn rectangles(&mut self, list: &HostList, p: &HostPipeline, count: u32, first: u32) -> bool {
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
                 .inputs
@@ -7351,6 +7425,7 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            self.host_vb_valid &= !(1u32 << slot);
         }
         true
     }
@@ -7367,16 +7442,19 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        if crate::streamline::hudless_wanted() {
-            self.before_shown_target(list, false);
+        let pipeline = self.resolved_pipeline();
+        if crate::streamline::hudless_wanted()
+            && let Some(p) = pipeline
+        {
+            self.before_shown_target(list, p, false);
         }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        let lost = self.topology == RECTANGLES && !pipeline.is_some_and(|p| p.rects);
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && pipeline.is_some_and(|p| self.prepare_with(list, p, true, false));
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7385,7 +7463,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(pipeline);
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

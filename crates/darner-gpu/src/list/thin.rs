@@ -133,7 +133,7 @@ impl Front {
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
-        {
+        if in_order() >= 2 {
             let mut live = held(&LIVE);
             if live.len() >= 256 && live.len().is_power_of_two() {
                 live.retain(|r| r.strong_count() > 0);
@@ -353,20 +353,44 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
-        loop {
-            let (chunk, back) = {
-                let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
-                    return;
-                };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+        let mut next = {
+            let mut inner = held(&self.inner);
+            let Some(chunk) = inner.chunks.pop_front() else {
+                inner.scheduled = false;
+                return;
             };
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
+            }
+            (chunk, inner.back as This)
+        };
+        loop {
+            let (chunk, back) = next;
             let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed, true);
+            let (done_kept, maybe_next) = {
+                let mut inner = held(&self.inner);
+                inner.kept.push(chunk);
+                inner.translated += 1;
+                if inner.waiters > 0 {
+                    self.moved.notify_all();
+                }
+                let done_kept = closed.then(|| self.close_locked(&mut inner));
+                let maybe_next = match inner.chunks.pop_front() {
+                    Some(chunk) => Some((chunk, inner.back as This)),
+                    None => {
+                        inner.scheduled = false;
+                        None
+                    }
+                };
+                (done_kept, maybe_next)
+            };
+            if let Some(done) = done_kept {
+                Self::finish_closed(done);
+            }
+            match maybe_next {
+                Some(pair) => next = pair,
+                None => return,
+            }
         }
     }
 
@@ -392,7 +416,7 @@ impl Recording {
             inner.back as This
         };
         let closed = self.translate_on(back, &words);
-        self.translated(words, closed, false);
+        self.translated_here(words, closed);
     }
 
     /// [`translate`] of a stream, counted; whether it closed the list.
@@ -414,44 +438,63 @@ impl Recording {
         closed
     }
 
-    /// A stream is translated (`handed`: one that was handed over).
-    fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
-        let mut inner = held(&self.inner);
-        inner.kept.push(chunk);
-        if handed {
-            inner.translated += 1;
-            if inner.waiters > 0 {
-                self.moved.notify_all();
-            }
-        }
-        if closed {
-            inner.closed = true;
-            let kept = std::mem::take(&mut inner.kept);
-            crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
+    /// Marks `inner` closed and extracts the streams to recycle after unlock.
+    fn close_locked(&self, inner: &mut Inner) -> ClosedStreams {
+        inner.closed = true;
+        let kept = std::mem::take(&mut inner.kept);
+        crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
+        #[cfg(feature = "diagnostics")]
+        let us = std::mem::take(&mut inner.us);
+        self.done.store(true, Release);
+        self.moved.notify_all();
+        ClosedStreams {
+            kept,
             #[cfg(feature = "diagnostics")]
-            let us = std::mem::take(&mut inner.us);
-            self.done.store(true, Release);
-            self.moved.notify_all();
-            drop(inner);
-            #[cfg(feature = "diagnostics")]
-            if repeat::on() {
-                repeat::closed(&kept, us);
-            }
-            give_back(kept);
-            STATS[2].fetch_add(1, Relaxed);
-            // (Not in the tests, which have no line.)
-            #[cfg(test)]
-            let _ = crate::queue::line_moved;
-            #[cfg(not(test))]
-            crate::queue::line_moved();
+            us,
         }
     }
+
+    /// Recycles closed recording streams and wakes the submission line without
+    /// holding `self.inner`.
+    fn finish_closed(closed: ClosedStreams) {
+        #[cfg(feature = "diagnostics")]
+        if repeat::on() {
+            repeat::closed(&closed.kept, closed.us);
+        }
+        give_back(closed.kept);
+        STATS[2].fetch_add(1, Relaxed);
+        // (Not in the tests, which have no line.)
+        #[cfg(test)]
+        let _ = crate::queue::line_moved;
+        #[cfg(not(test))]
+        crate::queue::line_moved();
+    }
+
+    /// A stream translated inline (`Front::here`, never handed over).
+    fn translated_here(&self, chunk: Vec<u64>, closed: bool) {
+        let done = {
+            let mut inner = held(&self.inner);
+            inner.kept.push(chunk);
+            closed.then(|| self.close_locked(&mut inner))
+        };
+        if let Some(done) = done {
+            Self::finish_closed(done);
+        }
+    }
+}
+
+struct ClosedStreams {
+    kept: Vec<Vec<u64>>,
+    #[cfg(feature = "diagnostics")]
+    us: u64,
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        if !inner.chunks.is_empty() || !inner.kept.is_empty() {
+            give_back(inner.chunks.drain(..).chain(inner.kept.drain(..)));
+        }
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -463,9 +506,13 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
+fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
+    let mut iter = streams.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
     let mut words = held(&WORDS);
-    for mut s in streams {
+    for mut s in iter {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
             s.clear();
             words.push(s);
@@ -1001,36 +1048,39 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+const _: () = assert!(EXTERNAL < 64);
+
+const BINDS_ONLY_MASK: u64 = (1u64 << Plain::TOPOLOGY as u64)
+    | (1u64 << Plain::STENCIL_REF as u64)
+    | (1u64 << Plain::DEPTH_BOUNDS as u64)
+    | (1u64 << Plain::COMPUTE_TABLE as u64)
+    | (1u64 << Plain::GRAPHICS_TABLE as u64)
+    | (1u64 << Plain::COMPUTE_CONSTANT as u64)
+    | (1u64 << Plain::GRAPHICS_CONSTANT as u64)
+    | (1u64 << Plain::COMPUTE_VIEW as u64)
+    | (1u64 << Plain::GRAPHICS_VIEW as u64)
+    | (1u64 << Plain::SET_PIPELINE as u64)
+    | (1u64 << Plain::CLEAR_STATE as u64)
+    | (1u64 << Plain::SAMPLE_MASK as u64)
+    | (1u64 << VIEWPORTS)
+    | (1u64 << SCISSORS)
+    | (1u64 << BLEND_FACTOR)
+    | (1u64 << HEAPS)
+    | (1u64 << COMPUTE_CONSTANTS)
+    | (1u64 << GRAPHICS_CONSTANTS)
+    | (1u64 << INDEX_BUFFER)
+    | (1u64 << VERTEX_BUFFERS);
+
 /// Calls that only bind or set state: the card runs nothing for them, so a
 /// full wait after them waits for no more than one before them
 /// ([`super::wait_share`]).
+#[inline]
 fn binds_only(op: u64) -> bool {
-    [
-        Plain::TOPOLOGY as u64,
-        Plain::STENCIL_REF as u64,
-        Plain::DEPTH_BOUNDS as u64,
-        Plain::COMPUTE_TABLE as u64,
-        Plain::GRAPHICS_TABLE as u64,
-        Plain::COMPUTE_CONSTANT as u64,
-        Plain::GRAPHICS_CONSTANT as u64,
-        Plain::COMPUTE_VIEW as u64,
-        Plain::GRAPHICS_VIEW as u64,
-        Plain::SET_PIPELINE as u64,
-        Plain::CLEAR_STATE as u64,
-        Plain::SAMPLE_MASK as u64,
-        VIEWPORTS,
-        SCISSORS,
-        BLEND_FACTOR,
-        HEAPS,
-        COMPUTE_CONSTANTS,
-        GRAPHICS_CONSTANTS,
-        INDEX_BUFFER,
-        VERTEX_BUFFERS,
-    ]
-    .contains(&op)
+    op < 64 && (BINDS_ONLY_MASK >> op) & 1 != 0
 }
 
 /// The calls that may record a full wait, and nothing else on the card.
+#[inline]
 fn waits(op: u64) -> bool {
     op == BARRIER || op == BARRIER_GROUPS || op == Plain::SYNC as u64
 }
@@ -1044,6 +1094,237 @@ impl Drop for Quiet {
     }
 }
 
+#[cfg(not(feature = "diagnostics"))]
+type LockedState<'a> = (&'a crate::host::HostList, std::sync::MutexGuard<'a, crate::draw::State>);
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn lock_state<'a>(list: This) -> Option<LockedState<'a>> {
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: `list` is one of our lists, exclusively translated by one thread
+    // at a time; callers drop the guard before any `super::*` call that may
+    // touch `List::host` or lock `List::state`.
+    let l = unsafe { &*list.cast::<List>() };
+    let host = l.host.as_ref()?;
+    Some((host, held(&l.state)))
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn slice_at<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
+    if ptr.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: `ptr` points into the translated stream written by `put_with`
+        // with `count` plain items of `T`.
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn ensure_state<'b, 'a>(
+    list: This,
+    locked: &'b mut Option<LockedState<'a>>,
+) -> Option<(&'a crate::host::HostList, &'b mut crate::draw::State)> {
+    if locked.is_none() {
+        *locked = lock_state(list);
+    }
+    locked.as_mut().map(|(h, s)| (*h, &mut **s))
+}
+
+/// Fast path for state, binding, draw, and dispatch ops in `translate`: keeps
+/// `List::state` locked across consecutive calls on the private back list
+/// instead of re-acquiring the mutex and re-checking `host_list` on each call.
+/// Returns `true` if `op` was handled.
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn run_locked_state<'a>(op: u64, list: This, w: &[u64], locked: &mut Option<LockedState<'a>>) -> bool {
+    let arg = |k: usize| w.get(k).copied().unwrap_or(0);
+    match op {
+        n if n == Plain::GRAPHICS_TABLE as u64 => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_table(false, arg(0) as u32, arg(1));
+            }
+        }
+        n if n == Plain::COMPUTE_TABLE as u64 => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_table(true, arg(0) as u32, arg(1));
+            }
+        }
+        n if n == Plain::GRAPHICS_VIEW as u64 => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_view(false, arg(0) as u32, arg(1));
+            }
+        }
+        n if n == Plain::COMPUTE_VIEW as u64 => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_view(true, arg(0) as u32, arg(1));
+            }
+        }
+        n if n == Plain::GRAPHICS_CONSTANT as u64 => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_constants(false, arg(0) as u32, &[arg(1) as u32], arg(2) as u32);
+            }
+        }
+        n if n == Plain::COMPUTE_CONSTANT as u64 => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_constants(true, arg(0) as u32, &[arg(1) as u32], arg(2) as u32);
+            }
+        }
+        GRAPHICS_CONSTANTS => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                let count = arg(1) as usize;
+                let values = slice_at(at::<u32>(w, 2, count), count);
+                s.set_constants(false, arg(0) as u32, values, (arg(0) >> 32) as u32);
+            }
+        }
+        COMPUTE_CONSTANTS => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                let count = arg(1) as usize;
+                let values = slice_at(at::<u32>(w, 2, count), count);
+                s.set_constants(true, arg(0) as u32, values, (arg(0) >> 32) as u32);
+            }
+        }
+        n if n == Plain::SET_PIPELINE as u64 => {
+            let pipeline = arg(0) as This;
+            crate::pipeline::bound(pipeline);
+            if let Some((_, s)) = ensure_state(list, locked) {
+                s.set_pipeline(pipeline);
+            }
+        }
+        n if n == Plain::DRAW_INDEXED as u64 => {
+            super::count_draw();
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call();
+                s.draw_indexed(host, arg(0) as u32, arg(1) as u32, arg(2) as u32, Word::unword(arg(3)), arg(4) as u32);
+            }
+        }
+        n if n == Plain::DRAW as u64 => {
+            super::count_draw();
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call();
+                s.draw(host, arg(0) as u32, arg(1) as u32, arg(2) as u32, arg(3) as u32);
+            }
+        }
+        n if n == Plain::DISPATCH as u64 => {
+            super::count_dispatch();
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call();
+                s.dispatch(host, arg(0) as u32, arg(1) as u32, arg(2) as u32, 0);
+            }
+        }
+        n if n == Plain::DISPATCH_X as u64 => {
+            super::count_dispatch();
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call();
+                s.dispatch(host, arg(0) as u32, arg(1) as u32, arg(2) as u32, arg(3) as u32);
+            }
+        }
+        n if n == Plain::DISPATCH_MESH as u64 => {
+            super::count_draw();
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call();
+                s.dispatch_mesh(host, [arg(0) as u32, arg(1) as u32, arg(2) as u32]);
+            }
+        }
+        n if n == Plain::DISPATCH_MESH_X as u64 => {
+            if arg(2) != 0 {
+                return false;
+            }
+            super::count_draw();
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call();
+                s.dispatch_mesh(host, [arg(0) as u32, 1, 1]);
+            }
+        }
+        VERTEX_BUFFERS => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                let start = arg(0) as u32;
+                let count = (arg(0) >> 32) as u32;
+                if arg(1) == 0 {
+                    s.clear_vertex_buffers(start, count);
+                } else {
+                    let views = slice_at(at_or::<VertexView>(w, 2), count as usize);
+                    s.set_vertex_buffers(start, views);
+                }
+            }
+        }
+        INDEX_BUFFER => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                let n = arg(0) as usize;
+                // SAFETY: stream holds an `IndexView` when `n != 0`.
+                s.set_index_buffer(unsafe { at::<IndexView>(w, 1, n).as_ref() });
+            }
+        }
+        n if n == Plain::TOPOLOGY as u64 => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                s.set_topology(host, arg(0) as u32);
+            }
+        }
+        n if n == Plain::STENCIL_REF as u64 => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                s.set_stencil_ref(host, arg(0) as u32);
+            }
+        }
+        n if n == Plain::DEPTH_BOUNDS as u64 => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                s.set_depth_bounds(host, Word::unword(arg(0)), Word::unword(arg(1)));
+            }
+        }
+        VIEWPORTS => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                let n = arg(0) as usize;
+                s.set_viewports(host, slice_at(at::<D3D12_VIEWPORT>(w, 1, n), n));
+            }
+        }
+        SCISSORS => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                let n = arg(0) as usize;
+                s.set_scissors(host, slice_at(at::<RECT>(w, 1, n), n));
+            }
+        }
+        BLEND_FACTOR => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                let n = arg(0) as usize;
+                // SAFETY: stream holds `[f32; 4]` when `n != 0`.
+                s.set_blend_factor(host, unsafe { at::<[f32; 4]>(w, 1, n).as_ref() });
+            }
+        }
+        HEAPS => {
+            if let Some((_, s)) = ensure_state(list, locked) {
+                let n = arg(0) as usize;
+                s.set_heaps(slice_at(at::<This>(w, 1, n), n));
+            }
+        }
+        TARGETS => {
+            if let Some((host, s)) = ensure_state(list, locked) {
+                host.title_call_keeping_mesh();
+                let n = (arg(0) as usize).min(8);
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if arg(1) >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if arg(2) != 0 { place(n) } else { 0 };
+                s.set_targets(host, &handles[..n], depth);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
@@ -1054,6 +1335,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         super::QUIET.set(Some(0));
         Quiet
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let mut locked_state: Option<LockedState<'_>> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1071,6 +1354,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         if op == EXTERNAL {
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                locked_state = None;
+            }
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             if share {
@@ -1087,6 +1374,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if run_locked_state(op, list, w, &mut locked_state) {
+            continue;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            locked_state = None;
         }
         if run_plain(op, list, w) {
             continue;
@@ -1691,5 +1986,37 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn multi_chunk_recording_drains_and_marks_done_in_one_run() {
+        let rec = Arc::new(Recording::new(0));
+        let stencil = Plain::STENCIL_REF as u64;
+        {
+            let mut inner = held(&rec.inner);
+            inner.chunks.push_back(vec![stencil | (1u64 << 16), 11]);
+            inner.chunks.push_back(vec![stencil | (1u64 << 16), 12, CLOSE]);
+            inner.handed = 2;
+            inner.scheduled = true;
+        }
+        rec.run();
+        assert!(rec.done());
+        let inner = held(&rec.inner);
+        assert!(!inner.scheduled);
+        assert!(inner.chunks.is_empty());
+        assert!(inner.kept.is_empty());
+        assert_eq!(inner.handed, 2);
+        assert_eq!(inner.translated, 2);
+    }
+
+    #[test]
+    fn bake_hash_lookup_matches_bake_shaders_and_rejects_masked() {
+        for hash in crate::draw::BAKE_PIXEL_SHADERS {
+            assert!(crate::draw::is_bake_hash(hash), "expected bake hash {hash}");
+            assert!(!crate::draw::is_bake_hash(&format!("{hash}-mask")));
+        }
+        assert!(crate::draw::is_bake_hash("089d6271be6650ef"));
+        assert!(crate::draw::is_bake_hash("d4111a6e6ea49d91"));
+        assert!(!crate::draw::is_bake_hash("0000000000000000"));
     }
 }

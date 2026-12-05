@@ -407,6 +407,7 @@ mod tests {
             container: hash.as_bytes().to_vec(),
             ambient: None,
             mirror: None,
+            bake: crate::draw::is_bake_hash(hash),
             translated: OnceLock::new(),
             masked: false,
             masked_twin: OnceLock::new(),

@@ -1986,6 +1986,7 @@ mod tests {
             masked: false,
             masked_twin: std::sync::OnceLock::new(),
             mirror: None,
+            bake: crate::draw::is_bake_hash(hash),
         })
     }
 
