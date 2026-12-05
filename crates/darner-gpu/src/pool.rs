@@ -1100,12 +1100,29 @@ fn park_target_after_reserves(budget: u64, target: u64, loading_room: u64, buffe
     loading_target.min(park_target_less_kept(target, buffer_room))
 }
 
+/// Cards under this budget ([`park_less_for`]): 4-8 GB cards (DXGI budget ~3.5-7.4 GB), where
+/// `DARNER_TEX_PARK_LESS_MB`'s 12 GB / 1440p default of 2,300 MB takes ~35-50% of the entire
+/// budget and leaves too little room for world-load textures.
+const PARK_LESS_SMALL: u64 = 8 << 30;
+
 /// Cards of this budget and more ([`park_target_less_on`]): 16 GB ones (about 14.6 to 15.2
 /// GB), not 12 GB ones (about 11.2 GB), where `DARNER_TEX_PARK_LESS_MB` was measured.
 const PARK_LESS_BIG: u64 = 13 << 30;
 
 /// What frame generation takes of the card for itself, at most (1.5 to 2 GB).
 const FRAMEGEN_ROOM: u64 = 2 << 30;
+
+/// Effective `DARNER_TEX_PARK_LESS_MB` for a card with `budget` bytes: on small cards under
+/// [`PARK_LESS_SMALL`], capped at a quarter of `budget` so a 12 GB / 1440p reserve (2,300 MB)
+/// does not collapse a 6 GB card's 80% target (3,771 MB) to 1,471 MB and strand tens of
+/// thousands of textures in PC memory; unchanged on 12+ GB cards or while `budget` is unknown.
+fn park_less_for(budget: u64, less: u64) -> u64 {
+    if budget != 0 && budget < PARK_LESS_SMALL {
+        less.min(budget / 4)
+    } else {
+        less
+    }
+}
 
 /// The park's `target` (a share of `budget`) less `less`, the room for what comes onto the
 /// card after the world loads ([`park_card_target`]). The share leaves room for frame
@@ -1114,8 +1131,9 @@ const FRAMEGEN_ROOM: u64 = 2 << 30;
 /// parked 44,166 of them with 6.2 GB in the PC's memory, and drew white trees (ShaB4NG,
 /// 2026-12-03; the same on an RTX 4080 SUPER, 13.5 GB shared). From [`PARK_LESS_BIG`] up,
 /// the target is at least the budget less `less` and frame generation's room, never more
-/// than the share.
+/// than the share. Under [`PARK_LESS_SMALL`], `less` is capped by [`park_less_for`].
 pub(crate) fn park_target_less_on(budget: u64, target: u64, less: u64) -> u64 {
+    let less = park_less_for(budget, less);
     let lower = park_target_less_kept(target, less);
     if less == 0 || budget < PARK_LESS_BIG {
         return lower;
@@ -1150,7 +1168,7 @@ fn park_less_settle(used: u64) {
     if !park_less_settle_on() || PARK_LESS_SETTLED.load(Ordering::Relaxed) {
         return;
     }
-    let less = PARK_LESS.load(Ordering::Relaxed);
+    let less = park_less_for(CARD_BUDGET.load(Ordering::Relaxed), PARK_LESS.load(Ordering::Relaxed));
     let [_, _, card_blocks, _] = park_blocks();
     let other = used.saturating_sub(card_blocks * BLOCK);
     let base = PARK_LESS_BASE.fetch_min(other, Ordering::Relaxed).min(other);
@@ -2995,10 +3013,18 @@ mod tests {
         assert_eq!(park_target_of(0, Some(8192), None), (8192 * 9 / 10) * MB);
         assert_eq!(park_target_of(14_600 * MB, Some(8192), Some(12_000)), 12_000 * MB);
         assert_eq!(park_target_of(500 * MB, None, None), 1024 * MB);
-        // The room for what comes after the world loads: as measured on 12 GB cards, and on
-        // 16 GB ones no longer counted twice with the share.
-        let (less, gb12, gb16, gb24) = (2300 * MB, 11_200 * MB, 15_227 * MB, 23_500 * MB);
+        // The room for what comes after the world loads: capped at 25% of budget on small cards
+        // (< 8 GiB), as measured on 12 GB cards, and on 16 GB ones no longer counted twice with
+        // the share.
+        let (less, gb6, gb8, gb12, gb16, gb24) = (2300 * MB, 4_714 * MB, 6_700 * MB, 11_200 * MB, 15_227 * MB, 23_500 * MB);
         let share = |b: u64| b / 100 * 80;
+        assert_eq!(park_less_for(gb6, less), gb6 / 4);
+        assert_eq!(park_less_for(gb6, 800 * MB), 800 * MB);
+        assert_eq!(park_less_for(gb8, less), gb8 / 4);
+        assert_eq!(park_less_for(gb12, less), less);
+        assert_eq!(park_less_for(0, less), less);
+        assert_eq!(park_target_less_on(gb6, share(gb6), less), share(gb6) - gb6 / 4);
+        assert_eq!(park_target_less_on(gb8, share(gb8), less), share(gb8) - gb8 / 4);
         assert_eq!(park_target_less_on(gb12, share(gb12), less), share(gb12) - less);
         assert_eq!(park_target_less_on(gb16, share(gb16), less), gb16 - less - 2048 * MB);
         assert!(park_target_less_on(gb16, share(gb16), less) > share(gb16) - less);
@@ -4303,11 +4329,11 @@ mod tests {
         let loading = 2300 * MIB;
         let buffers = 835 * MIB;
         let startup = park_target_after_reserves(budget, target, loading, buffers, false);
-        assert_eq!(startup, 1411 * MIB);
+        assert_eq!(startup, target - budget / 4);
         assert!(card_may_grow(true, Some([budget, 1153 * MIB, 0, 0]), startup));
         assert_eq!(park_target_after_reserves(budget, target, 0, buffers, false), target - buffers);
         assert_eq!(park_target_after_reserves(budget, target, loading, 0, false), startup);
-        assert_eq!(park_target_after_reserves(budget, target, loading, buffers, true), startup);
+        assert_eq!(park_target_after_reserves(budget, target, loading, buffers, true), 1411 * MIB);
 
         let big_budget = 15 * 1024 * MIB;
         let big_target = big_budget * 80 / 100;
