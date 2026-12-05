@@ -2027,8 +2027,8 @@ fn vram_budget_cap() -> Option<u64> {
 /// Cards whose system budget is under this get [`small_card_headroom`] taken off it.
 const SMALL_CARD_BUDGET: u64 = 7680 << 20;
 
-/// What a small card's budget is planned under, in bytes, when no `DARNER_VRAM_BUDGET_MB` is
-/// given (`DARNER_SMALL_CARD_HEADROOM_MB`, 512 by default, 0 turns it off, at most 2048).
+/// What a small card's budget is planned under, in bytes
+/// (`DARNER_SMALL_CARD_HEADROOM_MB`, 512 by default, 0 turns it off, at most 2048).
 ///
 /// The planners (the texture park's target, the card copies of title buffers, the room kept for
 /// render targets) weigh DXGI's use against the budget, but DLSS, the driver and the swap chain
@@ -2049,17 +2049,19 @@ fn small_card_headroom() -> u64 {
     }) << 20
 }
 
-/// The budget planned with for a system budget of `system` bytes: `cap` when given (the
-/// player's limit, as before); else, on a card under [`SMALL_CARD_BUDGET`], `system` less
-/// `headroom`, never under 2 GiB nor over `system`; else `system`.
+/// The budget planned with for a system budget of `system` bytes: on a card under
+/// [`SMALL_CARD_BUDGET`], `system` less `headroom`, never under 2 GiB nor over `system`; else
+/// `system`. An explicit `cap` (`DARNER_VRAM_BUDGET_MB`) caps that result from above so a higher
+/// ceiling — such as `ULTRA PERFORMANCE`'s `DARNER_VRAM_BUDGET_MB=6144` on a 6 GB laptop whose
+/// system budget is ~5.1 GB — never raises the planned budget back over the headroom; set
+/// `DARNER_SMALL_CARD_HEADROOM_MB=0` to disable the headroom itself.
 fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
-    if let Some(cap) = cap {
-        return system.min(cap);
-    }
-    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
-        return system;
-    }
-    system.saturating_sub(headroom).max(2048 << 20).min(system)
+    let base = if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
+        system
+    } else {
+        system.saturating_sub(headroom).max(2048 << 20).min(system)
+    };
+    cap.map_or(base, |cap| base.min(cap))
 }
 
 #[cfg(test)]
@@ -2069,16 +2071,23 @@ mod planned_budget_tests {
 
     #[test]
     fn small_cards_plan_under_their_budget_others_as_before() {
-        // RTX 4050 Laptop 6 GB: 5,116 MB less 512.
+        // RTX 3060 / 4050 Laptop 6 GB: 5,116 MB less 512.
         assert_eq!(planned_budget(5116 * MB, None, 512 * MB), 4604 * MB);
-        // An explicit limit decides, as before.
+        // A tighter explicit limit decides, as before.
         assert_eq!(planned_budget(5116 * MB, Some(4096 * MB), 512 * MB), 4096 * MB);
-        assert_eq!(planned_budget(5116 * MB, Some(8192 * MB), 512 * MB), 5116 * MB);
+        // A higher cap (such as ULTRA PERFORMANCE's 6144 MB or 8192 MB) never disables headroom.
+        assert_eq!(planned_budget(5116 * MB, Some(6144 * MB), 512 * MB), 4604 * MB);
+        assert_eq!(planned_budget(5116 * MB, Some(8192 * MB), 512 * MB), 4604 * MB);
+        // Tight 8 GB laptop under ULTRA PERFORMANCE keeps the 512 MB headroom; looser 8 GB card hits the 6144 MB cap.
+        assert_eq!(planned_budget(6400 * MB, Some(6144 * MB), 512 * MB), 5888 * MB);
+        assert_eq!(planned_budget(7200 * MB, Some(6144 * MB), 512 * MB), 6144 * MB);
         // A 12 GB card and an unknown budget: unchanged.
         assert_eq!(planned_budget(11_000 * MB, None, 512 * MB), 11_000 * MB);
+        assert_eq!(planned_budget(11_000 * MB, Some(6144 * MB), 512 * MB), 6144 * MB);
         assert_eq!(planned_budget(0, None, 512 * MB), 0);
         // Off, and never under 2 GiB.
         assert_eq!(planned_budget(5116 * MB, None, 0), 5116 * MB);
+        assert_eq!(planned_budget(5116 * MB, Some(6144 * MB), 0), 5116 * MB);
         assert_eq!(planned_budget(2300 * MB, None, 512 * MB), 2048 * MB);
         assert_eq!(planned_budget(1500 * MB, None, 512 * MB), 1500 * MB);
     }
@@ -21357,11 +21366,12 @@ impl Host {
             }
             VIDEO_MEMORY_AT.store(now_ms() + 1, Ordering::Release);
         }
-        // (`DARNER_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it, a
-        // small card is planned under its budget, [`small_card_headroom`])
-        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        // (`DARNER_VRAM_BUDGET_MB`: no more than that is taken as the budget; a small card is
+        // also planned under its budget, [`small_card_headroom`])
+        let cap = vram_budget_cap();
+        let budget = planned_budget(own.Budget, cap, small_card_headroom());
         static SAID: std::sync::Once = std::sync::Once::new();
-        if budget < own.Budget && vram_budget_cap().is_none() {
+        if budget < cap.map_or(own.Budget, |c| own.Budget.min(c)) {
             SAID.call_once(|| {
                 tracing::info!(
                     system_mb = own.Budget >> 20,
