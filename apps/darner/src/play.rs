@@ -1369,17 +1369,24 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = (if ultra { Some("540") } else { saved("DARNER_MENU_S_RES") })
-        .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
-        .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
-        .map_or("720", |(h, _)| *h);
+    // Under ULTRA PERFORMANCE, clamp larger sizes down to 540, while preserving Tier 0's 360.
+    let s_res = (if ultra {
+        match saved("DARNER_MENU_S_RES") {
+            Some("360") => Some("360"),
+            _ => Some("540"),
+        }
+    } else {
+        saved("DARNER_MENU_S_RES")
+    })
+    .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
+    .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
+    .map_or("720", |(h, _)| *h);
     // Series S picture above 1920x1080 (needs DLSS, like the sizes above).
     let s_out = saved("DARNER_MENU_S_OUT").filter(|o| series_s && s_output_switches(Some(o)).is_some());
     if ultra {
-        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files the start falls
-        // back to the game's own 1280x720 (the other sizes need DLSS). Not 640x360: there the
-        // player's arms turn black and back every few frames (2026-11-30, RTX 5070).
-        dlss = "performance";
+        // DLSS's upscaling makes 960x540 (or Tier 0's 640x360) the scene; without NVIDIA's
+        // files the start falls back to the game's own 1280x720 (the other sizes need DLSS).
+        dlss = if s_res == "360" { "ultraperformance" } else { "performance" };
     }
     if series_s
         && dlss != "off"
@@ -3746,6 +3753,33 @@ DARNER_MENU_ULTRA=1
 "), None);
         assert!(!series_s && !s.contains_key("DARNER_VRAM_BUDGET_MB"));
         assert_eq!(s.get("DARNER_MENU_ULTRA").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn ultra_performance_keeps_tier0_360p_and_ultra_overrides() {
+        let menu = parse_menu(
+            "DARNER_MENU_PRESET=ultra
+DARNER_MENU_CONSOLE=series-s
+DARNER_MENU_S_RES=360
+DARNER_MENU_DLSS=ultraperformance
+DARNER_AMBIENT_AIR=1.5
+DARNER_AMBIENT_SPECULAR=1
+DARNER_TEXTURE_QUALITY=low
+",
+        );
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("sdk")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(series_s);
+        assert_eq!(get("DARNER_MENU_PRESET"), Some("ultra"));
+        assert_eq!(get("DARNER_MENU_ULTRA"), Some("1"));
+        assert_eq!(get("DARNER_MENU_S_RES"), Some("360"));
+        assert_eq!(get("DARNER_DLSS_MODE"), Some("ultraperformance"));
+        assert_eq!(get("DARNER_TEXTURE_QUALITY"), Some("low"));
+        for k in ULTRA_OFF {
+            assert!(!s.contains_key(*k), "{k} still set under Tier 0 ultra");
+        }
+        assert_eq!(get("DARNER_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!((get("DARNER_VRAM_BUDGET_MB"), get("DARNER_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
     }
 
     #[test]
