@@ -280,7 +280,7 @@ const LOW_RAM_GB: u64 = 20;
 
 /// The PC's physical memory in GB (rounded up: a "16 GB" PC reports a little less).
 #[cfg(windows)]
-fn pc_ram_gb() -> Option<u64> {
+pub(crate) fn pc_ram_gb() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a sized structure of ours.
@@ -288,7 +288,7 @@ fn pc_ram_gb() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn pc_ram_gb() -> Option<u64> {
+pub(crate) fn pc_ram_gb() -> Option<u64> {
     None
 }
 

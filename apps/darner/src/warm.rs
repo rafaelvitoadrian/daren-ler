@@ -62,6 +62,19 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
+/// Default worker processes for `darner warm`: two-thirds of logical CPUs,
+/// capped by physical RAM on smaller PCs so parallel D3D12/driver compiler
+/// processes do not exhaust RAM and swap-thrash (e.g., 16-thread 16 GB laptops
+/// otherwise spawned 10 compiler processes at once). Explicit `--jobs` always wins.
+fn default_jobs(cores: usize, ram_gb: Option<u64>) -> usize {
+    let base = (cores * 2 / 3).max(1);
+    match ram_gb {
+        Some(gb) if gb <= 16 => base.min(4),
+        Some(gb) if gb <= 24 => base.min(6),
+        _ => base,
+    }
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = darner_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -242,7 +255,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         println!("DARNER_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(|| default_jobs(cores, crate::play::pc_ram_gb())).max(1);
     let naming = Instant::now();
     let names = known::names(&dir, &candidates, jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
@@ -1144,5 +1157,19 @@ mod tests {
         assert_eq!(run(&[0, 0, 0, 0, 1]), 0);
         assert_eq!(run(&[0, 0, 0, 0, 0]), STARTS);
         assert_eq!(run(&[0, 0, 1, 0, 0]), 2);
+    }
+
+    #[test]
+    fn default_jobs_caps_workers_on_low_ram_hosts() {
+        // 16-thread 16 GB laptop (e.g. Ryzen 7 5800H): capped to 4 instead of 10.
+        assert_eq!(default_jobs(16, Some(16)), 4);
+        assert_eq!(default_jobs(16, Some(15)), 4);
+        assert_eq!(default_jobs(4, Some(16)), 2);
+        // 24 GB host: capped to 6.
+        assert_eq!(default_jobs(16, Some(24)), 6);
+        // 32 GB+ or unknown RAM: unchanged two-thirds of logical CPUs.
+        assert_eq!(default_jobs(16, Some(32)), 10);
+        assert_eq!(default_jobs(16, None), 10);
+        assert_eq!(default_jobs(1, Some(16)), 1);
     }
 }
