@@ -256,12 +256,27 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Maximum device-local shadow copy bytes for `budget`: 512 MiB on small
+/// (< 7.5 GiB) cards, [`CARD_MOST`] (1024 MiB) on larger cards.
+fn card_most_for(budget: Option<u64>) -> u64 {
+    if budget.is_some_and(crate::cardmem::is_small_card_budget) {
+        512 << 20
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| card_most_for(crate::cardmem::figures().map(|f| f.budget)))
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -270,7 +285,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`), and `most` at most.
     if !crate::cardmem::may_place(size) {
         return None;
     }
@@ -287,7 +302,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 
 /// The most bytes of windows outside buffers whose copies are buffers in
 /// the card's memory that the CPU maps (a GPU upload heap: write-combined
-/// over the large BAR): 4,096 MB.
+/// over the large BAR): 4,096 MB on >= 8 GiB cards, 1,024 MB on small
+/// (< 7.5 GiB) cards unless `LARP_WINDOWS_BAR_MB` overrides it.
 ///
 /// Windows hold what draws and dispatches read from the title's own
 /// allocator (root views, vertices, indices, views of memory): one run had
@@ -308,8 +324,35 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_SMALL_CARD: u64 = 1024 << 20;
 
-/// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
+fn window_mapped_most_for(asked_mb: Option<u64>, budget: Option<u64>) -> u64 {
+    if let Some(mb) = asked_mb {
+        return mb << 20;
+    }
+    if budget.is_some_and(crate::cardmem::is_small_card_budget) {
+        WINDOW_MAPPED_SMALL_CARD
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
+
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("LARP_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = crate::cardmem::figures().map(|f| f.budget);
+        let limit = window_mapped_most_for(asked, budget);
+        if asked.is_some() || limit < WINDOW_MAPPED_MOST {
+            tracing::info!(mb = limit >> 20, "mapped windows: card BAR cap");
+        }
+        limit
+    })
+}
+
+/// Mapped windows ([`window_mapped_most`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
 /// writes to them (each makes the CPU read the copy over the bus).
 pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -367,11 +410,16 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    let limit = window_mapped_most();
+    if limit == 0 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -385,6 +433,27 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made
+}
+
+#[cfg(test)]
+mod small_card_tests {
+    use super::{CARD_MOST, WINDOW_MAPPED_MOST, card_most_for, window_mapped_most_for};
+
+    #[test]
+    fn small_card_caps_bar_windows_and_card_copies() {
+        const MB: u64 = 1 << 20;
+        // 6 GB RTX 3060 Laptop (~5,100 MB DXGI budget)
+        assert_eq!(window_mapped_most_for(None, Some(5100 * MB)), 1024 * MB);
+        assert_eq!(card_most_for(Some(5100 * MB)), 512 * MB);
+        // 12 GB+ card or unknown budget keeps full defaults
+        assert_eq!(window_mapped_most_for(None, Some(11_000 * MB)), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_most_for(None, None), WINDOW_MAPPED_MOST);
+        assert_eq!(card_most_for(Some(11_000 * MB)), CARD_MOST);
+        assert_eq!(card_most_for(None), CARD_MOST);
+        // Explicit LARP_WINDOWS_BAR_MB always wins (including 0)
+        assert_eq!(window_mapped_most_for(Some(0), Some(5100 * MB)), 0);
+        assert_eq!(window_mapped_most_for(Some(768), Some(5100 * MB)), 768 * MB);
+    }
 }
 
 /// The copies in the card's memory whose CPU side changed since they were

@@ -110,20 +110,37 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
-fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
+/// default [`SMALL_CARD_POOL_MB`] on small (< 7.5 GiB) cards and [`POOL_MB`] otherwise.
+fn pool_bytes_for(asked_mb: Option<u64>, small_card: bool) -> u64 {
+    let default_mb = if small_card { SMALL_CARD_POOL_MB } else { POOL_MB };
+    let mb = asked_mb.filter(|&mb| (1..4096).contains(&mb)).unwrap_or(default_mb);
     mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
+fn pool_bytes() -> u64 {
+    let asked = std::env::var("LARP_RT_POSITIONS_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    pool_bytes_for(asked, crate::cardmem::is_small_card())
+}
+
+/// [`pool_bytes`] by default on >= 8 GiB cards. Host structures peaked at 144.1-229.4 MB.
 const POOL_MB: u64 = 512;
+/// [`pool_bytes`] by default on small (< 7.5 GiB) cards: still >40% above the 229 MB peak.
+const SMALL_CARD_POOL_MB: u64 = 320;
+
+#[cfg(test)]
+mod pool_size_tests {
+    use super::{POOL_MB, SMALL_CARD_POOL_MB, pool_bytes_for};
+
+    #[test]
+    fn rt_positions_pool_scales_for_small_cards() {
+        assert_eq!(pool_bytes_for(None, true), SMALL_CARD_POOL_MB << 20);
+        assert_eq!(pool_bytes_for(None, false), POOL_MB << 20);
+        assert_eq!(pool_bytes_for(Some(256), true), 256 << 20);
+        assert_eq!(pool_bytes_for(Some(0), true), SMALL_CARD_POOL_MB << 20);
+    }
+}
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.

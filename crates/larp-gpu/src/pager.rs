@@ -186,22 +186,45 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Effective pool stream budget in bytes when the title's console budget is `own`,
+/// the player asked for `asked` (0: unset), and the host card reports `card_budget`.
+/// On small VRAM cards (< 7.5 GiB) with no explicit `--stream-budget`, automatically
+/// leaves ~2 GiB for render targets, RTAS, fed heap, and DLSS/FSR3 (clamped to
+/// `[1536 MiB, own]`) so 6 GB cards do not overflow into Windows shared RAM paging.
+fn effective_stream_budget(own: u64, asked: u64, card_budget: Option<u64>) -> Option<(u64, bool)> {
+    if own == 0 {
+        return None;
+    }
+    let asked = asked & !0xFFFF;
+    if asked != 0 {
+        return (asked < own).then_some((asked, true));
+    }
+    let card = card_budget?;
+    if !crate::cardmem::is_small_card_budget(card) {
+        return None;
+    }
+    const RESERVE: u64 = 2048 << 20;
+    const FLOOR: u64 = 1536 << 20;
+    let auto = card.saturating_sub(RESERVE).clamp(FLOOR, own) & !0xFFFF;
+    (auto < own).then_some((auto, false))
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
-        );
+    let card_budget = (asked == 0).then(|| crate::cardmem::figures().map(|f| f.budget)).flatten();
+    let Some((target, explicit)) = effective_stream_budget(own, asked, card_budget) else {
+        if asked != 0 {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            );
+        }
         return;
-    }
+    };
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -210,20 +233,42 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = ((u128::from(c[0]) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF;
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    unsafe { (t.budget as *mut u64).write_volatile(target) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let why = if explicit { "--stream-budget" } else { "auto small-card VRAM budget" };
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({why}), its category budgets from {} MB to {} MB",
         own >> 20,
-        asked >> 20,
+        target >> 20,
         mb(0),
         mb(1)
     );
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::effective_stream_budget;
+
+    #[test]
+    fn small_cards_auto_scale_stream_budget_when_unset() {
+        const MB: u64 = 1 << 20;
+        // RTX 3060 6 GB (~5,100 MB budget) under Series X (6,236 MB) and Series S (3,977 MB).
+        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
+        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
+        // Explicit --stream-budget always wins when below title budget.
+        assert_eq!(effective_stream_budget(3977 * MB, 2600 * MB, Some(5100 * MB)), Some((2600 * MB, true)));
+        assert_eq!(effective_stream_budget(3977 * MB, 5000 * MB, Some(5100 * MB)), None);
+        // 12 GB+ cards and unknown budgets keep console budget unchanged.
+        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(11_000 * MB)), None);
+        assert_eq!(effective_stream_budget(6236 * MB, 0, None), None);
+        // Very tight 3 GB budget floors at 1536 MB.
+        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(3000 * MB)), Some((1536 * MB, false)));
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of

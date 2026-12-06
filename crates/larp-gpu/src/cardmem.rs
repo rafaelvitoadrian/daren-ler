@@ -113,11 +113,30 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+/// DXGI VRAM budget below which an adapter counts as a small VRAM card (< 7.5 GiB, e.g. 6 GB RTX 3060 Laptop).
+pub(crate) const SMALL_CARD_BUDGET: u64 = 7680 << 20;
+
+/// Minimum budget margin reserved on small cards (< 7.5 GiB) so unaccounted driver,
+/// DLSS/FSR, and swap-chain VRAM never pushes DXGI usage past budget into WDDM paging.
+const SMALL_CARD_MARGIN: u64 = 512 << 20;
+
+/// Whether `budget` represents a small VRAM card (`0 < budget < SMALL_CARD_BUDGET`).
+pub(crate) const fn is_small_card_budget(budget: u64) -> bool {
+    budget > 0 && budget < SMALL_CARD_BUDGET
+}
+
+/// Whether the live adapter reports a small VRAM budget (`< 7.5 GiB`).
+pub(crate) fn is_small_card() -> bool {
+    figures().is_some_and(|f| is_small_card_budget(f.budget))
+}
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`SMALL_CARD_MARGIN`] (512 MiB) on small cards (< 7.5 GiB)
+    /// and [`MARGIN_LEAST`] (256 MiB) on larger cards.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let floor = if is_small_card_budget(self.budget) { SMALL_CARD_MARGIN } else { MARGIN_LEAST };
+        self.budget.saturating_sub((self.budget / 16).max(floor))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -129,7 +148,7 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target.
+/// The least margin between the budget and the target on >= 8 GiB cards.
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
@@ -233,15 +252,27 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Upper bound of DXGI card usage within which [`may_place`] allows placing a
+/// copy or mapped window in VRAM: 65% on small (< 7.5 GiB) cards so render
+/// targets, RTAS, and streamed textures retain headroom during world load; 80%
+/// on larger cards.
+fn may_place_limit(budget: u64) -> u64 {
+    if is_small_card_budget(budget) {
+        budget * 13 / 20
+    } else {
+        budget / 10 * 8
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under [`may_place_limit`]. Copies are made as the world loads,
+/// before its textures and targets are on the card.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= may_place_limit(f.budget);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -327,7 +358,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -351,4 +382,28 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Figures, is_small_card_budget, may_place_limit};
+
+    #[test]
+    fn small_card_reserves_512mb_headroom_and_65pct_place_cap() {
+        const MB: u64 = 1 << 20;
+        // 6 GB RTX 3060 Laptop (~5,100 MB DXGI budget)
+        let small = Figures { budget: 5100 * MB, system: 5100 * MB, used: 0 };
+        assert!(is_small_card_budget(small.budget));
+        assert_eq!(small.target(), (5100 - 512) * MB);
+        assert_eq!(may_place_limit(small.budget), (5100 * MB) * 13 / 20);
+
+        // 12 GB card (~11,000 MB budget): unchanged 1/16 margin and 80% place cap
+        let big = Figures { budget: 11_000 * MB, system: 11_000 * MB, used: 0 };
+        assert!(!is_small_card_budget(big.budget));
+        assert_eq!(big.target(), big.budget - big.budget / 16);
+        assert_eq!(may_place_limit(big.budget), big.budget / 10 * 8);
+
+        // Zero / unknown budget is not treated as a small card
+        assert!(!is_small_card_budget(0));
+    }
 }

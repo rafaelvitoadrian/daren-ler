@@ -26,4 +26,7 @@ fn main() {
             .define("D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS", "D3D12_HEAP_FLAGS(1024)");
     }
     build.compile("larp_d3d12ma");
+    if target_env == "gnu" {
+        println!("cargo:rustc-link-lib=uuid");
+    }
 }
