@@ -7709,8 +7709,12 @@ impl State {
         // records around it are not followed argument by argument, so what
         // the host list held before it and after it is not known.)
         self.root_args.clear();
+        self.host_vb_valid = 0;
+        self.host_ib = None;
         let ran = self.execute_indirect_inner(list, signature, arguments, count);
         self.root_args.clear();
+        self.host_vb_valid = 0;
+        self.host_ib = None;
         ran
     }
 
