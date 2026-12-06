@@ -314,9 +314,10 @@ impl Detached {
         &self.host
     }
 
-    /// Releases only dynamic descriptor slots after the host fence completes.
-    pub(crate) fn release_landed_slots(&mut self) {
-        self._state.release_landed_slots();
+    /// Takes this list's dynamic descriptor slots so a landing can release
+    /// every finished list in one batch after the host fence completes.
+    pub(crate) fn take_landed_slots(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_landed_slots(out);
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission

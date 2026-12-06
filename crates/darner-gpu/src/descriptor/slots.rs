@@ -44,6 +44,52 @@ fn plain() -> bool {
 }
 
 impl DynamicSlots {
+    /// Finds the first run of `n` contiguous `false` entries in `taken[start..stop]`
+    /// using 8-byte word skips for all-taken (`0x0101_0101_0101_0101`) and all-free (`0`)
+    /// blocks, yielding bit-identical positions to a byte-by-byte scan.
+    #[inline]
+    fn find_free_run(taken: &[bool], start: usize, stop: usize, n: usize) -> Option<usize> {
+        let mut i = start;
+        let mut run = 0usize;
+        while i < stop {
+            if i + 8 <= stop {
+                let word = u64::from_ne_bytes([
+                    u8::from(taken[i]),
+                    u8::from(taken[i + 1]),
+                    u8::from(taken[i + 2]),
+                    u8::from(taken[i + 3]),
+                    u8::from(taken[i + 4]),
+                    u8::from(taken[i + 5]),
+                    u8::from(taken[i + 6]),
+                    u8::from(taken[i + 7]),
+                ]);
+                if word == 0x0101_0101_0101_0101 {
+                    run = 0;
+                    i += 8;
+                    continue;
+                }
+                if word == 0 {
+                    if run + 8 >= n {
+                        return Some(i - run);
+                    }
+                    run += 8;
+                    i += 8;
+                    continue;
+                }
+            }
+            if taken[i] {
+                run = 0;
+            } else {
+                run += 1;
+                if run == n {
+                    return Some(i + 1 - n);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// The pre-#704 next-fit scan over one flag per slot.
     fn plain_alloc(&mut self, n: u32) -> Option<u32> {
         let taken = self.plain.as_mut()?;
@@ -52,21 +98,12 @@ impl DynamicSlots {
         let n = n as usize;
         let cursor = self.cursor as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough {
+            Self::find_free_run(taken, cursor, end, n)
+                .or_else(|| Self::find_free_run(taken, 0, second_end, n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long = self.too_long.min(n as u32);
@@ -1133,6 +1170,31 @@ mod tests {
             for i in 0..len {
                 assert_eq!(slots.is_taken(i), Some(oracle.taken[i as usize]), "slot {i} of {len}");
             }
+        }
+    }
+
+    #[test]
+    fn plain_scan_multi_word_slabs_match_reference() {
+        let len = 513u32;
+        let mut slots = DynamicSlots::new(len);
+        slots.plain = Some(vec![false; len as usize]);
+        let mut oracle = ReferenceSlots::new(len);
+        let mut rng = Rng::new(0x517C_C1B7_2722_0A95);
+        let mut held: Vec<(u32, u32)> = Vec::new();
+        for step in 0..5000 {
+            if rng.range(3) != 0 {
+                let n = if rng.range(3) == 0 { 32 } else { rng.range(36) };
+                let got = slots.alloc(n);
+                assert_eq!(got, oracle.alloc(n), "alloc({n}) at step {step}");
+                held.extend(got.map(|at| (at, n)));
+            } else if !held.is_empty() {
+                let (at, n) = held.swap_remove(rng.range(held.len() as u32) as usize);
+                assert_eq!(slots.release(at, n), oracle.release(at, n), "release({at}, {n}) at step {step}");
+            }
+            assert_eq!((slots.free, slots.cursor), (oracle.free, oracle.next), "step {step}");
+        }
+        for i in 0..len {
+            assert_eq!(slots.is_taken(i), Some(oracle.taken[i as usize]), "slot {i}");
         }
     }
 }
