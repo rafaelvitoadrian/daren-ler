@@ -794,17 +794,6 @@ pub(crate) struct State {
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
     host_rests: u64,
-    /// `(list.epoch(), shadow::changes())` at which `host_vb_valid` and
-    /// `host_vb_views` were resolved and bound onto the current host list.
-    host_vb_at: (u64, u64),
-    /// Bitmask of IA vertex buffer slots currently resolved (non-window
-    /// copies), refreshed, and bound on the host list at `host_vb_at`.
-    host_vb_valid: u32,
-    /// Cached host vertex buffer views for slots set in `host_vb_valid`.
-    host_vb_views: [D3D12_VERTEX_BUFFER_VIEW; 32],
-    /// Cached `(list.epoch(), shadow::changes(), IndexView)` when the current
-    /// non-window index buffer is already refreshed and bound on the host list.
-    host_ib: Option<(u64, u64, IndexView)>,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -2279,8 +2268,6 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.host_vb_valid = 0;
-        self.host_ib = None;
         self.fresh_tables.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2326,8 +2313,6 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.host_vb_valid = 0;
-        self.host_ib = None;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2462,7 +2447,6 @@ impl State {
             {
                 changed = true;
                 *slot = *v;
-                self.host_vb_valid &= !(1u32 << idx);
             }
         }
         self.rebound(OTHERS, changed);
@@ -2470,11 +2454,10 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
-        for (idx, slot) in self.vertex.iter_mut().enumerate().skip(start as usize).take(count as usize) {
+        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             if *slot != VertexView::default() {
                 changed = true;
                 *slot = VertexView::default();
-                self.host_vb_valid &= !(1u32 << idx);
             }
         }
         self.rebound(OTHERS, changed);
@@ -2482,11 +2465,7 @@ impl State {
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
-        let changed = self.index != index;
-        if changed {
-            self.host_ib = None;
-        }
-        self.rebound(OTHERS, changed);
+        self.rebound(OTHERS, self.index != index);
         self.index = index;
     }
 
@@ -2661,8 +2640,6 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.host_vb_valid = 0;
-        self.host_ib = None;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2981,81 +2958,46 @@ impl State {
             return false;
         }
         let l = &list.list;
-        // Vertex and index buffers the input layout reads. Within one list
-        // epoch and buffer-table generation, already-resolved non-window
-        // views stay refreshed and bound on the host list until changed.
-        let cache_ok = !cfg!(feature = "diagnostics") && !crate::winreads::on() && !crate::pagemap::on();
-        let at = if p.slots != 0 || indexed {
-            (list.epoch(), crate::shadow::changes())
-        } else {
-            (0, 0)
-        };
+        // Vertex and index buffers the input layout reads.
         if p.slots != 0 {
-            if !cache_ok || self.host_vb_at != at {
-                self.host_vb_valid = 0;
-                self.host_vb_at = at;
+            let count = (32 - p.slots.leading_zeros()) as usize;
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut active = p.slots;
+            while active != 0 {
+                let slot = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let v = self.vertex[slot];
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            if (self.host_vb_valid & p.slots) != p.slots {
-                let count = (32 - p.slots.leading_zeros()) as usize;
-                let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-                // Keep already-bound valid slots below `count` intact so later
-                // draws reading them still see them bound on the host list.
-                let below_mask = !0u32 >> (32 - count as u32);
-                let mut valid_below = self.host_vb_valid & below_mask;
-                while valid_below != 0 {
-                    let slot = valid_below.trailing_zeros() as usize;
-                    valid_below &= valid_below - 1;
-                    views[slot] = self.host_vb_views[slot];
-                }
-                let mut missing = p.slots & !self.host_vb_valid;
-                while missing != 0 {
-                    let slot = missing.trailing_zeros() as usize;
-                    missing &= missing - 1;
-                    let v = self.vertex[slot];
-                    if v.address == 0 || v.size == 0 {
-                        if cache_ok {
-                            self.host_vb_views[slot] = D3D12_VERTEX_BUFFER_VIEW::default();
-                            self.host_vb_valid |= 1u32 << slot;
-                        }
-                        continue;
-                    }
-                    let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                        continue;
-                    };
-                    shadow.refresh(list, v.address, u64::from(v.size));
-                    let view = D3D12_VERTEX_BUFFER_VIEW {
-                        BufferLocation: shadow.gpu(v.address),
-                        SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                        StrideInBytes: v.stride,
-                    };
-                    views[slot] = view;
-                    if cache_ok && !shadow.is_window() {
-                        self.host_vb_views[slot] = view;
-                        self.host_vb_valid |= 1u32 << slot;
-                    }
-                }
-                // SAFETY: an open list; the views name live host buffers.
-                unsafe {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                l.IASetVertexBuffers(0, Some(&views[..count]));
             }
         }
         if indexed {
             let v = self.index;
-            if !cache_ok || self.host_ib != Some((at.0, at.1, v)) {
-                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                    return false;
-                };
-                shadow.refresh(list, v.address, u64::from(v.size));
-                let view = D3D12_INDEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                    Format: DXGI_FORMAT(v.format as i32),
-                };
-                // SAFETY: an open list; the view names a live host buffer.
-                unsafe { l.IASetIndexBuffer(Some(&view)) };
-                self.host_ib = (cache_ok && !shadow.is_window()).then_some((at.0, at.1, v));
-            }
+            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                return false;
+            };
+            shadow.refresh(list, v.address, u64::from(v.size));
+            let view = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: shadow.gpu(v.address),
+                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                Format: DXGI_FORMAT(v.format as i32),
+            };
+            // SAFETY: an open list; the view names a live host buffer.
+            unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
@@ -3119,8 +3061,6 @@ impl State {
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
-            self.host_vb_valid = 0;
-            self.host_ib = None;
         }
     }
 
@@ -7425,7 +7365,6 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
-            self.host_vb_valid &= !(1u32 << slot);
         }
         true
     }
@@ -7709,12 +7648,8 @@ impl State {
         // records around it are not followed argument by argument, so what
         // the host list held before it and after it is not known.)
         self.root_args.clear();
-        self.host_vb_valid = 0;
-        self.host_ib = None;
         let ran = self.execute_indirect_inner(list, signature, arguments, count);
         self.root_args.clear();
-        self.host_vb_valid = 0;
-        self.host_ib = None;
         ran
     }
 
