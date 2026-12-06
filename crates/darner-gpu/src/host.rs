@@ -1269,6 +1269,18 @@ fn bury_pool() -> Option<&'static BuryPool> {
     })
 }
 
+/// Drops an already-GPU-idle COM object asynchronously on the `darner-bury`
+/// thread so landing and trimming paths never stall on driver teardown.
+fn drop_async<T: 'static>(object: T) {
+    if let Some(pool) = bury_pool() {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(vec![(0, Retired::Any(Box::new(object)))]);
+        pool.ready.notify_one();
+    } else {
+        drop(object);
+    }
+}
+
 /// Producers sample the submission number before locking a shard, so arrival
 /// order can differ from submission order. Entries are kept by that number,
 /// so a drain visits only the ones it releases, however they arrived.
@@ -3098,13 +3110,19 @@ impl Drop for HostList {
 }
 
 /// The most preludes [`PRELUDES`] keeps: `DARNER_PRELUDES_KEPT`, else 256,
-/// or 32 on a PC of less than 24 GiB of RAM (each pair costs the driver
-/// about 2.9 MB of the PC's memory, and more once its allocator grew).
+/// or 128 on a PC of less than 24 GiB of RAM. Keeping only 32 on 16 GB PCs
+/// caused constant `CreateCommandAllocator`/`CreateCommandList` thrashing on
+/// heavy gameplay frames (~180-230 lists/frame), while [`trim_preludes`]
+/// still reclaims excess pairs under memory pressure.
+fn preludes_kept_from(small_ram: bool, found: Option<u64>) -> usize {
+    found.unwrap_or(if small_ram { 128 } else { 256 }).min(4096) as usize
+}
+
 fn preludes_kept() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let found = std::env::var("DARNER_PRELUDES_KEPT").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        crate::residency::scaled_default(found, 32, 256).min(4096) as usize
+        preludes_kept_from(crate::residency::small_host_ram(), found)
     })
 }
 
@@ -3124,9 +3142,22 @@ pub(crate) fn trim_preludes(keep: usize) -> usize {
     };
     let n = gone.len();
     PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
-    // Released outside the lock.
-    drop(gone);
+    // Released outside the lock on the background bury thread.
+    drop_async(gone);
     n
+}
+
+#[cfg(test)]
+mod prelude_pool_tests {
+    use super::preludes_kept_from;
+
+    #[test]
+    fn preludes_kept_default_avoids_frame_thrash() {
+        assert_eq!(preludes_kept_from(true, None), 128);
+        assert_eq!(preludes_kept_from(false, None), 256);
+        assert_eq!(preludes_kept_from(true, Some(32)), 32);
+        assert_eq!(preludes_kept_from(true, Some(9999)), 4096);
+    }
 }
 
 /// The preludes [`PRELUDES`] keeps now, for the memory line.
@@ -3383,6 +3414,8 @@ fn prelude_worker_started() -> &'static PreludeWorker {
         std::thread::Builder::new()
             .name("darner-prelude".into())
             .spawn(move || {
+                crate::cores::keep_on_fast_cores("darner-prelude");
+                let mut priority = crate::cores::Priority::new();
                 let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     while guard.pending.is_none() {
@@ -3390,6 +3423,7 @@ fn prelude_worker_started() -> &'static PreludeWorker {
                     }
                     let jobs = guard.pending.take().unwrap();
                     drop(guard);
+                    priority.keep();
                     let res = record_preludes(&jobs);
                     guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.done = Some(res);
@@ -13627,7 +13661,7 @@ impl HostList {
             kept.push(prelude);
         } else {
             drop(kept);
-            drop(prelude);
+            drop_async(prelude);
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -16153,6 +16187,15 @@ fn submit_split_line(frames: f64) {
         tracing::info!(
             "the submissions' asking begun beside their first steps, per frame (DARNER_ASK_FIRST=1): {begun:.1}, {made_again:.1} \
              made again after flights were waited for, {more:.1} asked for more where it was made before"
+        );
+    }
+    static PRELUDES_MADE_LAST: AtomicU64 = AtomicU64::new(0);
+    let made_now = LISTS[1].load(Ordering::Relaxed);
+    let made_delta = made_now.saturating_sub(PRELUDES_MADE_LAST.swap(made_now, Ordering::Relaxed)) as f64 / frames;
+    if made_delta > 0.05 {
+        tracing::info!(
+            "preludes created per frame (make_prelude, kept cap {}): {made_delta:.2}",
+            preludes_kept()
         );
     }
     let sent: Vec<f64> = SEND_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
