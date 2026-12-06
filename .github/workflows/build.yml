@@ -1,0 +1,187 @@
+name: Build larp (Windows x64)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Also create a GitHub Release (requires a tag or generates a prerelease)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build & Package larp.zip
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\bin\
+            ~\.cargo\registry\index\
+            ~\.cargo\registry\cache\
+            ~\.cargo\git\db\
+            target\
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Verify DXC (Windows Kits)
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = Get-ChildItem -Path $kits -Filter 'dxc.exe' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq 'x64' } |
+            Sort-Object FullName |
+            Select-Object -Last 1
+          if (-not $dxc) {
+            throw "dxc.exe not found under $kits"
+          }
+          Write-Host "Using DXC: $($dxc.FullName)"
+          "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $dxc.FullName --version
+
+      - name: Build larp.exe and replacement shaders
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p larp
+
+      - name: Stage larp distribution package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'larp-stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force "$stage\bin\D3D12", "$stage\bin\shader-replace" | Out-Null
+
+          # 1. Copy launcher scripts, README.txt, options.ini, bindings.ini
+          Copy-Item -Path 'packaging\*' -Destination $stage -Recurse -Force
+
+          # 2. Copy compiled larp.exe
+          $exe = 'target\x86_64-pc-windows-msvc\release\larp.exe'
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          Copy-Item -LiteralPath $exe -Destination "$stage\bin\larp.exe" -Force
+
+          # 3. Copy compiled replacement shaders (.dxil, .views, .interface)
+          $sr = 'target\shader-replace'
+          if (-not (Test-Path $sr)) { throw "Missing $sr" }
+          Copy-Item -Path "$sr\*" -Destination "$stage\bin\shader-replace\" -Force
+
+          # Helper to verify SHA-256
+          function Assert-Sha256([string]$Path, [string]$Expected) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+            if ($actual -ne $Expected.ToLowerInvariant()) {
+              throw "SHA-256 mismatch for ${Path}: expected $Expected, got $actual"
+            }
+            Write-Host "Verified SHA-256 OK: $(Split-Path -Leaf $Path) ($actual)"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $dl = Join-Path $env:RUNNER_TEMP 'larp-dl'
+          New-Item -ItemType Directory -Force $dl | Out-Null
+
+          # 4. Download & verify Microsoft Direct3D 12 Agility SDK 1.620.2 (official NuGet)
+          $d3dPkg = Join-Path $dl 'Microsoft.Direct3D.D3D12.1.620.2.nupkg'
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2' -OutFile $d3dPkg -UseBasicParsing
+          $zip = [IO.Compression.ZipFile]::OpenRead($d3dPkg)
+          try {
+            foreach ($dll in @('D3D12Core.dll', 'd3d12SDKLayers.dll')) {
+              $entry = $zip.Entries | Where-Object { $_.FullName -eq "build/native/bin/x64/$dll" } | Select-Object -First 1
+              if (-not $entry) { throw "Missing build/native/bin/x64/$dll in Agility SDK package" }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, "$stage\bin\D3D12\$dll", $true)
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Assert-Sha256 "$stage\bin\D3D12\D3D12Core.dll" '70a6d47d335b4a15180544c01a35b8474522a369dc582d85fe0573131a3aeaa0'
+          Assert-Sha256 "$stage\bin\D3D12\d3d12SDKLayers.dll" '3140822f550003d322b0a0681e0c40af7364c561296a1d7eeb96b3258c9cd32d'
+
+          # 5. Download & verify SDL3 3.4.20 (official libsdl-org GitHub release)
+          $sdlZip = Join-Path $dl 'SDL3-3.4.20-win32-x64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip' -OutFile $sdlZip -UseBasicParsing
+          $zip = [IO.Compression.ZipFile]::OpenRead($sdlZip)
+          try {
+            $entry = $zip.Entries | Where-Object { $_.Name -eq 'SDL3.dll' } | Select-Object -First 1
+            if (-not $entry) { throw "Missing SDL3.dll in SDL3 archive" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, "$stage\bin\SDL3.dll", $true)
+          } finally {
+            $zip.Dispose()
+          }
+          Assert-Sha256 "$stage\bin\SDL3.dll" '66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40'
+
+          # 6. Copy MSVC CRT redistributable DLLs from Visual Studio installation
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio VC tools not found" }
+          $crtDir = Get-ChildItem -Path "$vsPath\VC\Redist\MSVC" -Directory -Recurse |
+            Where-Object { $_.Name -like 'Microsoft.VC*.CRT' -and $_.Parent.Name -eq 'x64' } |
+            Sort-Object FullName |
+            Select-Object -Last 1
+          if (-not $crtDir) { throw "MSVC x64 CRT redistributable directory not found under $vsPath" }
+          Write-Host "Using MSVC CRT from: $($crtDir.FullName)"
+          foreach ($dll in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $srcDll = Join-Path $crtDir.FullName $dll
+            if (-not (Test-Path $srcDll)) { throw "Missing $srcDll" }
+            Copy-Item -LiteralPath $srcDll -Destination "$stage\bin\$dll" -Force
+          }
+
+          # 7. Write BUILD.txt
+          $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          $dirty = @(git status --porcelain).Count
+          "larp.exe built $now; checkout at commit $shortSha with $dirty uncommitted files when packed $now (built on GitHub Actions Windows)" |
+            Out-File -FilePath "$stage\BUILD.txt" -Encoding ascii
+
+          # 8. Sanity-check package contents before zipping
+          $dxilCount = @(Get-ChildItem "$stage\bin\shader-replace\*.dxil").Count
+          $viewsCount = @(Get-ChildItem "$stage\bin\shader-replace\*.views").Count
+          $ifaceCount = @(Get-ChildItem "$stage\bin\shader-replace\*.interface").Count
+          Write-Host "Shader replacements: $dxilCount .dxil, $viewsCount .views, $ifaceCount .interface"
+          if ($dxilCount -ne 85 -or $viewsCount -ne 64 -or $ifaceCount -ne 5) {
+            throw "Unexpected shader-replace counts: dxil=$dxilCount views=$viewsCount interface=$ifaceCount"
+          }
+
+          # 9. Pack larp.zip with forward-slash zip entries
+          $outZip = Join-Path $env:GITHUB_WORKSPACE 'larp.zip'
+          if (Test-Path $outZip) { Remove-Item -Force $outZip }
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $outZip, [IO.Compression.CompressionLevel]::Optimal, $false)
+          $sizeMB = [math]::Round((Get-Item $outZip).Length / 1MB, 2)
+          Write-Host "Created $outZip ($sizeMB MB)"
+
+      - name: Upload larp.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-windows-x64
+          path: larp.zip
+          if-no-files-found: error
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag larp.zip --title "larp $tag" --generate-notes
