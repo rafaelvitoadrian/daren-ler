@@ -2237,7 +2237,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
-    crate::watch::look_at_holes();
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
@@ -3798,12 +3797,24 @@ impl State {
         let frame = crate::frame::current();
         // (`DARNER_THIN_HEAP_ORDER`: opened before the frame's pass is
         // marked done, held until what it finds is queued for the next
-        // submission, `crate::host::heap_order`.)
-        let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
-            // (Its submission waits for the pass, `heap_order::take_into`.)
-            if ordered.is_some() {
-                list.skipped_heap_pass();
+        // submission, `crate::host::heap_order`. Lists that skip the pass
+        // record `heap_order::opened()` so their submission only waits for
+        // passes opened before they skipped — never for later frames' passes
+        // already opened by thin-list translation workers.)
+        let heap_ordered = crate::host::heap_order::on();
+        if host.buffer_frame.load(Ordering::Acquire) == frame {
+            if heap_ordered {
+                list.skipped_heap_pass(crate::host::heap_order::opened());
+            }
+            return Some(gpu);
+        }
+        let ordered = heap_ordered.then(crate::host::heap_order::open);
+        if host.buffer_frame.swap(frame, Ordering::AcqRel) == frame {
+            // Drop our unneeded guard before reading `opened()` so
+            // `take_before` never waits on this lost race.
+            drop(ordered);
+            if heap_ordered {
+                list.skipped_heap_pass(crate::host::heap_order::opened());
             }
             return Some(gpu);
         }
@@ -3822,6 +3833,7 @@ impl State {
                 if let Some(open) = ordered {
                     crate::host::heap_order::push(open, &found);
                 }
+                crate::watch::look_at_holes();
                 found
             });
         } else {
@@ -3829,6 +3841,7 @@ impl State {
             if let Some(open) = ordered {
                 crate::host::heap_order::push(open, &found);
             }
+            crate::watch::look_at_holes();
             for (shadow, from, to) in found {
                 // (`crate::winreads` counted the pass's views, one by one.)
                 shadow.refresh_counted(list, from, to - from);
