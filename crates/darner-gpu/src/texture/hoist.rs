@@ -192,6 +192,7 @@ impl<T> Hoist<T> {
 
     /// Closes the current epoch, waits at most `limit` for its passes to
     /// end, and takes what is queued.
+    #[cfg(test)]
     pub(crate) fn take(&self, limit: Duration) -> Taken<T> {
         let started = Instant::now();
         let mut timed_out = false;

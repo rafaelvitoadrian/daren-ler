@@ -5696,9 +5696,10 @@ enum Step {
 #[derive(Default)]
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
-    /// The list skipped the frame's heap buffer pass, done by another list
-    /// (`DARNER_THIN_HEAP_ORDER`): its submission waits for that pass.
-    skipped_heap_pass: bool,
+    /// The list skipped a frame's heap buffer pass, done by another list
+    /// (`DARNER_THIN_HEAP_ORDER`): the `heap_order::opened()` mark then, so
+    /// its submission waits only for passes opened up to that mark.
+    skipped_heap_pass: Option<u64>,
     /// Texture passes opened when the list closed (`crate::texture::hoist`):
     /// its submission waits for those. `None`: not closed through
     /// [`HostList::close`], all are waited for.
@@ -5866,7 +5867,7 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
-        self.skipped_heap_pass = false;
+        self.skipped_heap_pass = None;
         self.upload_mark = None;
         self.framegen_camera = Default::default();
         // The list's submissions finished: its frame generation snapshots
@@ -11908,7 +11909,8 @@ impl Host {
         if let Some(first) = runs.first()
             && heap_order::on()
         {
-            heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass));
+            let before = runs.iter().filter_map(|r| r.deferred().skipped_heap_pass).max();
+            heap_order::take_into(first, before);
         }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
@@ -15334,9 +15336,11 @@ impl HostList {
     }
 
     /// The list read the heap's buffers by index without doing the frame's
-    /// heap buffer pass itself (`heap_order`).
-    pub(crate) fn skipped_heap_pass(&self) {
-        self.deferred().skipped_heap_pass = true;
+    /// heap buffer pass itself (`heap_order`): record the pass mark `before`
+    /// so its submission waits only for passes opened up to then.
+    pub(crate) fn skipped_heap_pass(&self, before: u64) {
+        let mut deferred = self.deferred();
+        deferred.skipped_heap_pass = Some(deferred.skipped_heap_pass.map_or(before, |prev| prev.max(before)));
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the

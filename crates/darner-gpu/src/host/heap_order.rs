@@ -65,6 +65,14 @@ pub(crate) fn open() -> Open<'static, Pass> {
     QUEUED.open_detached()
 }
 
+/// How many heap buffer passes were opened so far: a list that skips the
+/// frame's pass records this mark so its submission only waits for passes
+/// opened up to then (`take_before`), never for later frames' passes queued
+/// ahead by thin-list translation workers.
+pub(crate) fn opened() -> u64 {
+    QUEUED.opened()
+}
+
 /// Counts since the last five-second line: passes queued, their ranges,
 /// passes claimed, ranges claimed, bytes of them, takes that waited, wait
 /// µs, longest wait µs, timeouts.
@@ -81,30 +89,33 @@ pub(crate) fn push(open: Open<'static, Pass>, refreshes: &[aside::Refresh]) {
 }
 
 /// The steps of what `passes` found, in the order found, and their bytes.
-fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
-    let mut bytes = 0;
-    let steps = passes
-        .iter()
-        .flat_map(|p| &p.refreshes)
-        .filter(|(_, from, to)| to > from)
-        .map(|(shadow, from, to)| {
-            bytes += to - from;
-            Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)
-        })
-        .collect();
-    (steps, bytes)
+fn steps(passes: Vec<Pass>) -> (Vec<Step>, u64) {
+    let total: usize = passes.iter().map(|p| p.refreshes.len()).sum();
+    let mut bytes = 0u64;
+    let mut out = Vec::with_capacity(total);
+    for pass in passes {
+        for (shadow, from, to) in pass.refreshes {
+            if to > from {
+                bytes += to - from;
+                out.push(Step::Refresh(shadow, from as usize, (to - from) as usize));
+            }
+        }
+    }
+    (out, bytes)
 }
 
 /// At a submission, under its lock, before anything looks at its steps:
 /// what passes queued goes in front of `first`'s steps. Only when one of its
-/// lists `skipped` the frame's pass does it wait for the passes still open;
-/// else it takes what is queued, and the open passes stay for the next
-/// take. Every submission waited: pmfwiw's RTX 4070 Ti, .03 against the
-/// release, 63 ms a second, 3.2 ms a frame under the submission lock, the
-/// title 4.8 ms a frame longer at presents, five times as many frames over
-/// 50 ms ("feels heavy" at the same frame rate).
-pub(crate) fn take_into(first: &HostList, skipped: bool) {
-    let taken = if skipped { QUEUED.take(crate::texture::hoist::wait_limit()) } else { QUEUED.take_queued() };
+/// lists skipped a frame's pass (`before = Some(mark)`) does it wait for the
+/// passes opened up to `mark` (`Hoist::take_before`), mirroring
+/// `crate::texture::hoist::take` so a submission never stalls on later
+/// frames' passes already opened by thin-list workers; else it takes what is
+/// queued, and any open passes stay for a later take.
+pub(crate) fn take_into(first: &HostList, before: Option<u64>) {
+    let taken = match before {
+        Some(mark) => QUEUED.take_before(mark, crate::texture::hoist::wait_limit()),
+        None => QUEUED.take_queued(),
+    };
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -115,11 +126,18 @@ pub(crate) fn take_into(first: &HostList, skipped: bool) {
     if taken.items.is_empty() {
         return;
     }
-    let (steps, bytes) = steps(&taken.items);
-    STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
+    let count = taken.items.len() as u64;
+    let (mut steps, bytes) = steps(taken.items);
+    STATS[2].fetch_add(count, Ordering::Relaxed);
     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    first.deferred().copies.splice(0..0, steps);
+    let mut deferred = first.deferred();
+    if deferred.copies.is_empty() {
+        deferred.copies = steps;
+    } else {
+        steps.append(&mut deferred.copies);
+        deferred.copies = steps;
+    }
 }
 
 /// The five-second line (when on).
@@ -135,5 +153,31 @@ pub(crate) fn line() {
          timeouts",
         bytes as f64 / 1e6
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn detached_take_before_skips_later_frame_passes() {
+        let hoist: &'static Hoist<u32> = Box::leak(Box::new(Hoist::new()));
+        let frame_n = hoist.open_detached();
+        let skipped_mark = hoist.opened();
+        // Finish frame N's pass before frame N's later submission runs.
+        hoist.push(10);
+        drop(frame_n);
+        // Frame N+1's pass is already open on `darner-aside` while frame N submits.
+        let frame_n1 = hoist.open_detached();
+        let taken = hoist.take_before(skipped_mark, Duration::from_secs(5));
+        assert!(!taken.timed_out);
+        assert_eq!(taken.waited, Duration::ZERO);
+        assert_eq!(taken.items, vec![10]);
+        hoist.push(11);
+        drop(frame_n1);
+        let next = hoist.take_queued();
+        assert_eq!(next.items, vec![11]);
+    }
 }
 
