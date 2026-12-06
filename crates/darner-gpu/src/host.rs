@@ -2145,6 +2145,18 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// DXGI budget threshold below which an adapter counts as a small VRAM card (< 7.5 GiB).
+pub(crate) const fn small_card_budget() -> u64 {
+    SMALL_CARD_BUDGET
+}
+
+/// Whether the live host adapter reports a small VRAM budget (`0 < budget < SMALL_CARD_BUDGET`).
+pub(crate) fn is_small_card() -> bool {
+    host_made()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, ..]| budget > 0 && budget < SMALL_CARD_BUDGET)
+}
+
 /// What `make` makes, made on a thread of ours (`name`) at the first ask
 /// and `None` until then, so the thread asking (a list thread, the
 /// submission) never waits in the driver for it: a list thread that made
