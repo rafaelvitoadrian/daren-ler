@@ -875,20 +875,50 @@ impl Drop for State {
 }
 
 impl State {
-    /// Gives back only dynamic slots once this detached list's host fence
-    /// has completed. Leave backing state to the original cleanup point.
-    pub(crate) fn release_landed_slots(&mut self) {
+    /// Takes only dynamic slots once this detached list's host fence has
+    /// completed, so the caller can release a whole landing in one batch.
+    /// Leave backing state to the original cleanup point.
+    pub(crate) fn take_landed_slots(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
         if !self.tables_gone {
-            self.release_dynamic_slots();
+            out.append(&mut self.dynamic);
+            self.dyn_slab = (0, 0, 0, 0);
         }
     }
 
-    fn release_dynamic_slots(&mut self) {
-        // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
-        // ranges are one slot, and the per-range locks cost several ms a frame (issue 4591).
-        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
-        self.dynamic.clear();
-        self.dyn_slab = (0, 0, 0, 0);
+    /// Allocates `n` dynamic slots on `host` from this list's 32-slot slab
+    /// when `n < 32`, cutting `HostHeap::next` mutex contention across thin
+    /// recording threads without depending on `DARNER_FAST_LIST_VIEWS`.
+    /// Returns `(first, from_slab)`: when `from_slab` is `true`, the enclosing
+    /// slab is already pushed to `self.dynamic` so the caller must not push
+    /// `(first, n)` to `self.dynamic` or `SharedTables`.
+    fn take_dynamic_slab(
+        &mut self,
+        heap_ptr: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<(u32, bool)> {
+        const SLAB: u32 = 32;
+        let host_id = host.id();
+        if self.dyn_slab.0 == heap_ptr && self.dyn_slab.1 == host_id && self.dyn_slab.3 >= n {
+            let first = self.dyn_slab.2;
+            self.dyn_slab.2 += n;
+            self.dyn_slab.3 -= n;
+            return Some((first, true));
+        }
+        if n < SLAB
+            && let Some(slab_first) = host.dynamic(SLAB)
+        {
+            self.dynamic.push((heap_ptr, host_id, slab_first, SLAB));
+            self.dyn_slab = (heap_ptr, host_id, slab_first + n, SLAB - n);
+            return Some((slab_first, true));
+        }
+        host.dynamic(n)
+            .or_else(|| unparked_room(heap_ptr, host, n))
+            .or_else(|| {
+                crate::host::settle_for_fence();
+                host.dynamic(n)
+            })
+            .map(|first| (first, false))
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -2242,8 +2272,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+            self.dynamic.clear();
         }
         self.dyn_slab = (0, 0, 0, 0);
         for (heap, id, first) in self.shared.drain(..) {
@@ -3614,13 +3645,12 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some((index, from_slab)) = self.take_dynamic_slab(key.0, host, 1) else {
                 return false;
             };
-            self.dynamic.push((key.0, host.id(), index, 1));
+            if !from_slab {
+                self.dynamic.push((key.0, host.id(), index, 1));
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::RootTables, 1);
             if let Some((a, s)) = &shadow {
@@ -3686,13 +3716,12 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some((index, from_slab)) = self.take_dynamic_slab(key.0, host, 1) else {
                 return false;
             };
-            self.dynamic.push((key.0, host.id(), index, 1));
+            if !from_slab {
+                self.dynamic.push((key.0, host.id(), index, 1));
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::RootTables, 1);
             match &shadow {
@@ -6846,33 +6875,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TableMisses, 1);
             let fast_lv = crate::descriptor::host::fast_list_views();
-            let use_slab = fast_lv && !shared_tables();
-            let mut from_slab = false;
-            let first_opt = if use_slab
-                && self.dyn_slab.0 == heap_key.0
-                && self.dyn_slab.1 == host.id()
-                && self.dyn_slab.3 >= n
-            {
-                let f = self.dyn_slab.2;
-                self.dyn_slab.2 += n;
-                self.dyn_slab.3 -= n;
-                from_slab = true;
-                Some(f)
-            } else if use_slab && n < 32 {
-                const SLAB: u32 = 32;
-                if let Some(slab_first) = host.dynamic(SLAB) {
-                    self.dynamic.push((heap_key.0, host.id(), slab_first, SLAB));
-                    self.dyn_slab = (heap_key.0, host.id(), slab_first + n, SLAB - n);
-                    from_slab = true;
-                    Some(slab_first)
-                } else {
-                    host.dynamic(n)
-                        .or_else(|| unparked_room(heap_key.0, host, n))
-                        .or_else(|| {
-                            crate::host::settle_for_fence();
-                            host.dynamic(n)
-                        })
-                }
+            let use_slab = !shared_tables() || entries.iter().any(|u| u.kind == ResourceType::Cbv);
+            let alloc = if use_slab {
+                self.take_dynamic_slab(heap_key.0, host, n)
             } else {
                 host.dynamic(n)
                     .or_else(|| unparked_room(heap_key.0, host, n))
@@ -6880,8 +6885,9 @@ impl State {
                         crate::host::settle_for_fence();
                         host.dynamic(n)
                     })
+                    .map(|first| (first, false))
             };
-            let Some(first) = first_opt else {
+            let Some((first, from_slab)) = alloc else {
                 // No room, but another list made a table of the same
                 // records this frame at another table: the draw reads that
                 // run, and this table's title slots are marked a table's as
@@ -7137,7 +7143,7 @@ impl State {
                 crate::copystat::fill_end(fill_ns);
                 crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
             }
-            if shared_tables() && !constants {
+            if !from_slab && shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
             } else if !from_slab {

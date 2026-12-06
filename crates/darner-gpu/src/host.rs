@@ -1204,6 +1204,26 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         .push_back((started, Retired::Resource(object)));
 }
 
+/// [`retire_resource`] for a batch of resources under a single shard lock.
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let count = objects.len() as u64;
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+    retired_shard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend_at(started, objects.into_iter().map(Retired::Resource));
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -1269,6 +1289,10 @@ impl<T> RetirementQueue<T> {
 
     fn push_back(&mut self, (at, object): (u64, T)) {
         self.waiting.entry(at).or_default().push(object);
+    }
+
+    fn extend_at(&mut self, at: u64, objects: impl IntoIterator<Item = T>) {
+        self.waiting.entry(at).or_default().extend(objects);
     }
 
     #[cfg(test)]
@@ -11070,11 +11094,20 @@ impl Host {
                 // relay_worker only hands over flights whose host fences
                 // completed. Copy-back uses buffers owned by the flight;
                 // its dynamic descriptor slots can already be reused.
+                // Batch every list of the landing into one release call so
+                // `SHADER_HEAPS` and `HostHeap::next` are locked once per
+                // landing instead of once per detached list.
+                let releasing = std::time::Instant::now();
+                let mut landed_slots: Vec<(usize, u64, u32, u32)> = Vec::new();
                 for flight in &mut flights {
                     for detached in &mut flight.lists {
-                        detached.release_landed_slots();
+                        detached.take_landed_slots(&mut landed_slots);
                     }
                 }
+                if !landed_slots.is_empty() {
+                    crate::descriptor::release_dynamic_batch(&landed_slots, true);
+                }
+                crate::land::spent(crate::land::stat::SLOTS, releasing);
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
