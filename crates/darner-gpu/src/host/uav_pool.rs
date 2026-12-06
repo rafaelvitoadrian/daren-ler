@@ -66,12 +66,16 @@ pub(super) fn uav_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_UAV_POOL").is_none_or(|v| v != "0"))
 }
 
-pub(super) fn uav_spare_limit() -> u64 {
-    if crate::residency::limited_host_ram() {
+fn uav_spare_limit_for(limited_ram: bool, small_card: bool) -> u64 {
+    if limited_ram || small_card {
         UAV_SPARE_LIMITED
     } else {
         UAV_SPARE_MOST
     }
+}
+
+pub(super) fn uav_spare_limit() -> u64 {
+    uav_spare_limit_for(crate::residency::limited_host_ram(), is_small_card())
 }
 
 /// Rounds a scratch UAV request to a power-of-two multiple of 64 KiB up to
@@ -772,5 +776,13 @@ mod tests {
             "UAV_POOL=1 (64 HostLists reset + 4x between): median {ron:.2} ms (samples {reset_on:.2?})"
         );
         println!("Reset+between speedup: {:.2}x ({:.2} ms saved per 256 between copies)", roff / ron.max(1e-6), roff - ron);
+    }
+
+    #[test]
+    fn uav_spare_limit_caps_on_small_vram_cards() {
+        assert_eq!(uav_spare_limit_for(false, false), UAV_SPARE_MOST);
+        assert_eq!(uav_spare_limit_for(true, false), UAV_SPARE_LIMITED);
+        assert_eq!(uav_spare_limit_for(false, true), UAV_SPARE_LIMITED);
+        assert_eq!(uav_spare_limit_for(true, true), UAV_SPARE_LIMITED);
     }
 }

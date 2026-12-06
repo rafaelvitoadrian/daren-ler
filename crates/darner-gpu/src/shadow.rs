@@ -1521,12 +1521,33 @@ static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Bytes alive of arenas whose card side is in the PC's memory instead.
 static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `DARNER_MEMORY_CARD_MB` says otherwise.
+/// Computes [`arena_card_most`] in bytes from an explicit `DARNER_MEMORY_CARD_MB`
+/// override and the adapter's DXGI VRAM budget (if known).
+/// On small cards (`0 < budget < small_card_budget()`), caps default arena VRAM
+/// to half of the budget (at most 2 GiB) so arenas do not crowd out textures and
+/// render targets; larger cards keep the 4 GiB default.
+fn arena_card_most_from(asked_mb: Option<u64>, budget: Option<u64>) -> u64 {
+    if let Some(mb) = asked_mb {
+        return mb << 20;
+    }
+    if let Some(b) = budget
+        && b > 0
+        && b < crate::host::small_card_budget()
+    {
+        return (b / 2).min(2048 << 20);
+    }
+    4096 << 20
+}
+
+/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB on >= 8 GiB cards,
+/// half of VRAM budget (at most 2 GiB) on small (< 8 GiB) cards, unless
+/// `DARNER_MEMORY_CARD_MB` says otherwise.
 fn arena_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let mb = std::env::var("DARNER_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        let budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        arena_card_most_from(mb, budget)
     })
 }
 
@@ -1593,13 +1614,14 @@ fn window_card_for(size: u64) -> Option<CardSide> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let big_card = host()
-            .and_then(|host| host.video_memory())
-            .is_some_and(|[budget, ..]| budget >= WINDOW_MAPPED_BIG_CARD);
+        let budget = host().and_then(|host| host.video_memory()).map(|[budget, ..]| budget);
+        let big_card = budget.is_some_and(|b| b >= WINDOW_MAPPED_BIG_CARD);
+        let small_card = budget.is_some_and(|b| b > 0 && b < crate::host::small_card_budget());
         let unset = window_mapped_default(
             crate::residency::shared_is_small(),
             crate::residency::small_host_ram(),
             big_card,
+            small_card,
         );
         std::env::var("DARNER_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
     })
@@ -1612,19 +1634,23 @@ fn window_mapped_most() -> u64 {
 const WINDOW_MAPPED_BIG_CARD: u64 = 14 << 30;
 
 /// [`window_mapped_most`] in MiB when `DARNER_WINDOWS_BAR_MB` is unset.
-/// 4096 when the shared budget is small and card memory can be mapped; else
-/// 3072 on a small host, by itself: Windows lets a card share at most half
-/// the RAM, and the windows filled that on a 16 GB PC (RTX 3060) about a
-/// minute into the world: `0x8007000E` on a host command list, then a driver
-/// fault (issue #1520; PR #6, the launcher's auto of 85a529b, lost when the
-/// script became a shim). Else 4096 on a card with a big budget
-/// ([`WINDOW_MAPPED_BIG_CARD`]): on an RTX 5080 16 GB with 32 GB of RAM the
-/// process's shared GPU memory was 1.6-2.4 GB lower in the world and the
-/// card's own 1.9-2.2 GB higher, with the picture unchanged. Other machines
-/// keep them off, as before. An explicit
-/// `DARNER_WINDOWS_BAR_MB` (0 included) decides as before.
-fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) -> u64 {
-    if shared_small {
+/// 1024 on a small VRAM card (< 7.5 GiB budget) with small host RAM or a small
+/// shared budget (e.g. RTX 3060 6 GB + 16 GB RAM, where 3072-4096 MiB starves
+/// the texture park and render targets); else 4096 when the shared budget is
+/// small and card memory can be mapped; else 3072 on a small host, by itself:
+/// Windows lets a card share at most half the RAM, and the windows filled that
+/// on a 16 GB PC (RTX 3060) about a minute into the world: `0x8007000E` on a
+/// host command list, then a driver fault (issue #1520; PR #6, the launcher's
+/// auto of 85a529b, lost when the script became a shim). Else 4096 on a card
+/// with a big budget ([`WINDOW_MAPPED_BIG_CARD`]): on an RTX 5080 16 GB with
+/// 32 GB of RAM the process's shared GPU memory was 1.6-2.4 GB lower in the
+/// world and the card's own 1.9-2.2 GB higher, with the picture unchanged.
+/// Other machines keep them off, as before. An explicit `DARNER_WINDOWS_BAR_MB`
+/// (0 included) decides as before.
+fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool, small_card: bool) -> u64 {
+    if small_card && (shared_small || small_ram) {
+        1024
+    } else if shared_small {
         4096
     } else if small_ram {
         3072
@@ -1637,19 +1663,38 @@ fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) ->
 
 #[cfg(test)]
 mod window_mapped_default_tests {
-    use super::window_mapped_default;
+    use super::{arena_card_most_from, window_mapped_default};
 
     #[test]
     fn big_cards_get_windows_in_card_memory_small_hosts_as_before() {
-        // The small hosts, whatever the card: as before.
+        // Non-small cards (>= 7.5 GiB budget): unchanged.
         for big_card in [false, true] {
-            assert_eq!(window_mapped_default(true, true, big_card), 4096);
-            assert_eq!(window_mapped_default(true, false, big_card), 4096);
-            assert_eq!(window_mapped_default(false, true, big_card), 3072);
+            assert_eq!(window_mapped_default(true, true, big_card, false), 4096);
+            assert_eq!(window_mapped_default(true, false, big_card, false), 4096);
+            assert_eq!(window_mapped_default(false, true, big_card, false), 3072);
         }
+        // Small VRAM cards (< 7.5 GiB budget) on small RAM/shared hosts cap default BAR to 1024 MiB.
+        assert_eq!(window_mapped_default(true, true, false, true), 1024);
+        assert_eq!(window_mapped_default(true, false, false, true), 1024);
+        assert_eq!(window_mapped_default(false, true, false, true), 1024);
         // A bigger host: only with a big card.
-        assert_eq!(window_mapped_default(false, false, true), 4096);
-        assert_eq!(window_mapped_default(false, false, false), 0);
+        assert_eq!(window_mapped_default(false, false, true, false), 4096);
+        assert_eq!(window_mapped_default(false, false, false, false), 0);
+        assert_eq!(window_mapped_default(false, false, false, true), 0);
+    }
+
+    #[test]
+    fn arena_card_most_scales_on_small_cards() {
+        const MB: u64 = 1 << 20;
+        // 6 GB laptop (~4,700 MB planned budget): capped at 2 GiB (min(budget/2, 2048 MiB)).
+        assert_eq!(arena_card_most_from(None, Some(4700 * MB)), 2048 * MB);
+        // Tighter 3.5 GiB budget: half of budget.
+        assert_eq!(arena_card_most_from(None, Some(3500 * MB)), 1750 * MB);
+        // 8-12+ GB cards (>= 7680 MiB budget) or unknown budget: unchanged 4 GiB default.
+        assert_eq!(arena_card_most_from(None, Some(8192 * MB)), 4096 * MB);
+        assert_eq!(arena_card_most_from(None, None), 4096 * MB);
+        // Explicit DARNER_MEMORY_CARD_MB always wins.
+        assert_eq!(arena_card_most_from(Some(3072), Some(4700 * MB)), 3072 * MB);
     }
 
     #[test]

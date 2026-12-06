@@ -128,7 +128,10 @@ pub fn adapter_driver() -> i64 {
 }
 
 /// Own memory from which a card counts as one of its own, not an integrated GPU.
-const CARD_MEMORY: u64 = 2 << 30;
+/// 3 GiB (not 2 GiB) so dual-GPU Ryzen laptops with 2 GiB BIOS UMA reserved for
+/// their Vega iGPU on the laptop display output still pick the discrete GPU,
+/// while single-GPU / iGPU-only machines still fall back to `best`.
+const CARD_MEMORY: u64 = 3 << 30;
 
 /// The adapter `hardware_adapter` takes from (adapter, name, own memory,
 /// whether a monitor is plugged into it).
@@ -195,6 +198,18 @@ mod adapter_tests {
         // A name no card has: the rule as without one.
         assert_eq!(name(cards(), Some("arc b580")), "NVIDIA GeForce RTX 4070 Ti");
         assert!(pick_adapter(Vec::<Card>::new(), None).is_none());
+    }
+
+    #[test]
+    fn a_laptop_with_2gb_uma_igpu_picks_the_discrete_gpu() {
+        let laptop = vec![
+            ((), "AMD Radeon(TM) Graphics".to_owned(), 2 << 30, true),
+            ((), "NVIDIA GeForce RTX 3060 Laptop GPU".to_owned(), 6 << 30, false),
+        ];
+        assert_eq!(name(laptop, None), "NVIDIA GeForce RTX 3060 Laptop GPU");
+        // A single-GPU machine with a 2 GiB iGPU still selects it via `best`.
+        let igpu_only = vec![((), "AMD Radeon(TM) Graphics".to_owned(), 2 << 30, true)];
+        assert_eq!(name(igpu_only, None), "AMD Radeon(TM) Graphics");
     }
 
     #[test]
