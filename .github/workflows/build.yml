@@ -115,7 +115,7 @@ jobs:
           } finally {
             $zip.Dispose()
           }
-          Assert-Sha256 "$stage\bin\D3D12\D3D12Core.dll" '70a6d47d335b4a15180544c01a35b8474522a369dc582d85fe0573131a3aeaa0'
+          Assert-Sha256 "$stage\bin\D3D12\D3D12Core.dll" '70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0'
           Assert-Sha256 "$stage\bin\D3D12\d3d12SDKLayers.dll" '3140822f550003d322b0a0681e0c40af7364c561296a1d7eeb96b3258c9cd32d'
 
           # 5. Download & verify SDL3 3.4.20 (official libsdl-org GitHub release)
