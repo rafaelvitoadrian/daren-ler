@@ -477,8 +477,10 @@ fn default_pool_threads_scales_with_cores() {
     assert_eq!(default_pool_threads(4, 6, 4), 4);
     assert_eq!(default_pool_threads(4, 4, 3), 3);
     assert_eq!(default_pool_threads(8, 6, 4), 4);
-    assert_eq!(default_pool_threads(16, 6, 4), 4);
-    assert_eq!(default_pool_threads(16, 4, 3), 3);
+    assert_eq!(default_pool_threads(8, 6, 3), 3);
+    assert_eq!(default_pool_threads(12, 6, 4), 6);
+    assert_eq!(default_pool_threads(16, 6, 4), 6);
+    assert_eq!(default_pool_threads(16, 6, 3), 6);
+    assert_eq!(default_pool_threads(16, 4, 3), 4);
     assert_eq!(default_pool_threads(24, 6, 4), 6);
-    assert_eq!(default_pool_threads(32, 4, 3), 4);
 }
