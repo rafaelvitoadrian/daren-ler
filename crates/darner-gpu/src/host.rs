@@ -3412,15 +3412,24 @@ impl Drop for AsyncPreludes {
     }
 }
 
+/// Time the submitting thread spent blocked in `AsyncPreludes::join` (ns).
+static PRELUDE_JOIN_NS: AtomicU64 = AtomicU64::new(0);
+
 /// Records all non-empty prelude plans of a submission, in parallel across
-/// `each_under` when there are at least 2 distinct `HostList`s (4 if `DARNER_ASYNC_PRELUDES=0`).
+/// `each_prelude` when there are at least 2 distinct `HostList`s (4 if `DARNER_ASYNC_PRELUDES=0`).
 fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList>> {
     if jobs.is_empty() {
         return Vec::new();
     }
     let min_parallel = if async_preludes_on() { 2 } else { 4 };
+    // Only serialize when at least one prelude will actually record a GPU
+    // compute detile (`Staging::gpu` is `Some`), where parallel workers could
+    // reorder the `recorded` swap across two lists referencing the same staging.
     let detiles_serial = crate::gpudetile::detiler().is_some()
-        && jobs.iter().any(|(_, j)| !j.plan.detiles.is_empty() || !j.plan.uploads.is_empty());
+        && jobs.iter().any(|(_, j)| {
+            j.plan.detiles.iter().any(|s| s.has_gpu_detile())
+                || j.plan.uploads.iter().any(|(u, _)| u.staging().has_gpu_detile())
+        });
     let parallel = jobs.len() >= min_parallel && !detiles_serial && {
         let ptrs: Vec<usize> = jobs.iter().map(|(_, j)| j.list as usize).collect();
         all_unique_ptrs(&ptrs)
@@ -3435,9 +3444,9 @@ fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList
             .collect();
     }
     let slots = PreludeSlots((0..jobs.len()).map(|_| std::cell::UnsafeCell::new(None)).collect());
-    crate::land::each_under(jobs.len(), &|i| {
+    crate::land::each_prelude(jobs.len(), &|i| {
         let job = &jobs[i].1;
-        // SAFETY: every `job.list` pointer is unique and alive across `each_under`.
+        // SAFETY: every `job.list` pointer is unique and alive across `each_prelude`.
         let cmd = unsafe { (*job.list).record_prelude(&job.plan) };
         // SAFETY: index `i` is written exclusively by this worker.
         unsafe { slots.write(i, cmd) };
@@ -12417,7 +12426,9 @@ impl Host {
             shadow.placed_copy(at, &bytes);
         }
         if let Some(ap) = async_preludes {
+            let joining = std::time::Instant::now();
             ap.join(&mut lists);
+            PRELUDE_JOIN_NS.fetch_add(joining.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -16012,6 +16023,10 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    let prelude_join_ms = PRELUDE_JOIN_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    if prelude_join_ms > 0.05 {
+        tracing::info!("async preludes join per frame (inside card-copies part): {prelude_join_ms:.1} ms");
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(

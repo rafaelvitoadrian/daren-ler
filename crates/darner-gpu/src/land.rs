@@ -355,27 +355,73 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| Pool::new("darner-land", threads())).each(count, f);
 }
 
+/// Scales helper pool sizes down on 8-core/16-thread (or smaller) hosts so
+/// concurrent pools (`darner-under`, `darner-records`, `darner-views`,
+/// `darner-preludes`) do not oversubscribe alongside thin recording threads.
+/// Explicit environment overrides always take precedence.
+fn default_pool_threads(cores: usize, full: usize, capped: usize) -> usize {
+    if cores <= 16 {
+        capped.min(cores.max(1))
+    } else {
+        full
+    }
+}
+
+fn available_cores() -> usize {
+    std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get)
+}
+
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`DARNER_UNDER_THREADS`, 6 with this one).
+/// (`DARNER_UNDER_THREADS`, 6 with this one on >16-thread hosts, 4 on <=16-thread hosts).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("DARNER_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
+        let default = default_pool_threads(available_cores(), 6, 4);
+        let threads = std::env::var("DARNER_UNDER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default);
         Pool::new("darner-under", threads.clamp(1, 16))
     })
     .each(count, f);
 }
 
+/// [`Pool::each`] on dedicated threads for parallel prelude command-list
+/// recording (`DARNER_PRELUDE_THREADS`, 4 with this one on >16-thread hosts,
+/// 3 on <=16-thread hosts), avoiding `turn` mutex contention with
+/// [`each_under`] while `AsyncPreludes` overlaps `batch.flush()`.
+pub(crate) fn each_prelude(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let default = default_pool_threads(available_cores(), 4, 3);
+        let threads = std::env::var("DARNER_PRELUDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default);
+        Pool::new("darner-preludes", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`DARNER_VIEW_THREADS`, 4 with this one, 6 for records; 1:
-/// on this one alone). Those for `records`, the heaps' records copied as
-/// bytes, are others than those for the views picked by index: submissions
-/// wait for the first, lists for the second, and each kept the other waiting.
+/// kept for making descriptors (`DARNER_VIEW_THREADS`, 4 with this one / 6 for
+/// records on >16-thread hosts, 3 / 4 on <=16-thread hosts; 1: on this one
+/// alone). Those for `records`, the heaps' records copied as bytes, are others
+/// than those for the views picked by index: submissions wait for the first,
+/// lists for the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("DARNER_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let default = if records {
+                default_pool_threads(available_cores(), 6, 4)
+            } else {
+                default_pool_threads(available_cores(), 4, 3)
+            };
+            let threads = std::env::var("DARNER_VIEW_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default);
             Pool::new(if records { "darner-records" } else { "darner-views" }, threads.clamp(1, 16))
         })
         .each(count, f);

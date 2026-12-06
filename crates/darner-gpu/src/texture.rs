@@ -3104,6 +3104,12 @@ impl Staging {
         if self.gpu.is_some() { 0 } else { self.base }
     }
 
+    /// Whether this staging buffer uses compute-shader GPU detiling
+    /// (`DARNER_GPU_DETILE`) rather than CPU detiling.
+    pub(crate) fn has_gpu_detile(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     /// Forgets that a prelude of `submission` recorded the detiling, so a
     /// prelude recorded again (its first recording was lost, as to
     /// `E_OUTOFMEMORY`) records it once more.
