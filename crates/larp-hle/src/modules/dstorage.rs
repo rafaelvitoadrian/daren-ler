@@ -431,7 +431,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let workers = worker_count_for(logical, larp_gpu::total_physical_ram(), asked);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -440,11 +444,27 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
+}
+
+const SMALL_RAM_BYTES: u64 = 20 << 30;
+
+/// Chooses the DirectStorage decode worker count so 8-core / 16 GB laptops are
+/// not oversubscribed by 16 concurrent BCPack/zlib threads competing with the
+/// title's render threads. Explicit `LARP_DSTORAGE_WORKERS` always overrides.
+fn worker_count_for(logical: usize, total_ram_bytes: Option<u64>, asked: Option<usize>) -> usize {
+    if let Some(n) = asked.filter(|&n| n > 0) {
+        return n.clamp(1, 32);
+    }
+    if logical <= 16 || total_ram_bytes.is_some_and(|b| b <= SMALL_RAM_BYTES) {
+        (logical / 4).clamp(2, 4)
+    } else {
+        (logical / 2).clamp(4, 12)
+    }
 }
 
 impl Scheduler {
@@ -474,6 +494,14 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // Keep background decompression below the title's render threads and GPU relay.
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1210,5 +1238,24 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::worker_count_for;
+
+    #[test]
+    fn dstorage_workers_avoid_oversubscribing_8c_16gb_laptops() {
+        const GIB: u64 = 1 << 30;
+        // Ryzen 7 5800H (16T) + 16 GB RAM -> 4 workers instead of 16
+        assert_eq!(worker_count_for(16, Some(15 * GIB), None), 4);
+        // 8T / 16 GB -> 2 workers
+        assert_eq!(worker_count_for(8, Some(15 * GIB), None), 2);
+        // 32T / 32 GB desktop -> 12 workers
+        assert_eq!(worker_count_for(32, Some(32 * GIB), None), 12);
+        // Explicit LARP_DSTORAGE_WORKERS overrides
+        assert_eq!(worker_count_for(16, Some(15 * GIB), Some(6)), 6);
+        assert_eq!(worker_count_for(16, Some(15 * GIB), Some(0)), 4);
     }
 }

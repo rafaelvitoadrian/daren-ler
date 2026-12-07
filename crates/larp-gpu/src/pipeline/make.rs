@@ -1165,10 +1165,33 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+/// System RAM threshold below/at which pipeline compilation concurrency is capped
+/// to avoid driver-compiler RAM spikes and CPU oversubscription on 16 GB laptops.
+const SMALL_RAM_BYTES: u64 = 20 << 30;
+
+fn worker_count_for(logical: usize, total_ram_bytes: Option<u64>, asked: Option<usize>) -> usize {
+    if let Some(n) = asked.filter(|&n| n > 0) {
+        return n.clamp(1, 32);
+    }
+    if total_ram_bytes.is_some_and(|b| b <= SMALL_RAM_BYTES) {
+        (logical / 3).clamp(2, 6)
+    } else {
+        (logical * 3 / 4).clamp(2, 24)
+    }
+}
+
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
-    tracing::info!(workers, "host pipeline workers: started");
+    let asked = std::env::var("LARP_PIPELINE_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let ram = crate::host::total_physical_ram();
+    let workers = worker_count_for(logical, ram, asked);
+    tracing::info!(
+        workers,
+        ram_gb = ram.map_or(0, |b| b >> 30),
+        "host pipeline workers: started"
+    );
     workers
 }
 
@@ -1249,5 +1272,22 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::worker_count_for;
+
+    #[test]
+    fn pipeline_workers_cap_on_16gb_and_respect_override() {
+        const GIB: u64 = 1 << 30;
+        // Ryzen 7 5800H (16T) + 16 GB RAM (~15.3 GiB usable) -> 5 workers instead of 12
+        assert_eq!(worker_count_for(16, Some(15 * GIB), None), 5);
+        // 32T + 32 GB desktop keeps full 24 workers
+        assert_eq!(worker_count_for(32, Some(32 * GIB), None), 24);
+        // Explicit LARP_PIPELINE_WORKERS always overrides
+        assert_eq!(worker_count_for(16, Some(15 * GIB), Some(8)), 8);
+        assert_eq!(worker_count_for(16, Some(15 * GIB), Some(0)), 5);
     }
 }

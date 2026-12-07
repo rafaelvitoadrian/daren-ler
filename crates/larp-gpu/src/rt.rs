@@ -129,19 +129,6 @@ const POOL_MB: u64 = 512;
 /// [`pool_bytes`] by default on small (< 7.5 GiB) cards: still >40% above the 229 MB peak.
 const SMALL_CARD_POOL_MB: u64 = 320;
 
-#[cfg(test)]
-mod pool_size_tests {
-    use super::{POOL_MB, SMALL_CARD_POOL_MB, pool_bytes_for};
-
-    #[test]
-    fn rt_positions_pool_scales_for_small_cards() {
-        assert_eq!(pool_bytes_for(None, true), SMALL_CARD_POOL_MB << 20);
-        assert_eq!(pool_bytes_for(None, false), POOL_MB << 20);
-        assert_eq!(pool_bytes_for(Some(256), true), 256 << 20);
-        assert_eq!(pool_bytes_for(Some(0), true), SMALL_CARD_POOL_MB << 20);
-    }
-}
-
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
@@ -4958,5 +4945,18 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod pool_size_tests {
+    use super::{POOL_MB, SMALL_CARD_POOL_MB, pool_bytes_for};
+
+    #[test]
+    fn rt_positions_pool_scales_for_small_cards() {
+        assert_eq!(pool_bytes_for(None, true), SMALL_CARD_POOL_MB << 20);
+        assert_eq!(pool_bytes_for(None, false), POOL_MB << 20);
+        assert_eq!(pool_bytes_for(Some(256), true), 256 << 20);
+        assert_eq!(pool_bytes_for(Some(0), true), SMALL_CARD_POOL_MB << 20);
     }
 }

@@ -619,11 +619,24 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Default recording thread count when `LARP_SUBRENDER_WORKERS` is unset:
+/// 6 on <= 16-thread CPUs (e.g. 8C/16T laptops) so two cores remain free for
+/// the title's main/render threads, `larp-relay`, and D3D12 driver threads;
+/// full `most` (8) on wider CPUs.
+fn default_workers_for(most: usize, logical: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    let count = if logical <= 16 { 6.min(most) } else { most };
+    (count > BUILT).then_some(count)
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers_for`].
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        return default_workers_for(most, logical);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -794,4 +807,17 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::default_workers_for;
+
+    #[test]
+    fn subrender_defaults_to_six_on_16t_and_eight_on_wider_cpus() {
+        assert_eq!(default_workers_for(8, 16), Some(6));
+        assert_eq!(default_workers_for(8, 12), Some(6));
+        assert_eq!(default_workers_for(8, 24), Some(8));
+        assert_eq!(default_workers_for(5, 16), None);
+    }
 }

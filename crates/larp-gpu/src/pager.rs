@@ -250,27 +250,6 @@ fn lower_budget() {
     );
 }
 
-#[cfg(test)]
-mod budget_tests {
-    use super::effective_stream_budget;
-
-    #[test]
-    fn small_cards_auto_scale_stream_budget_when_unset() {
-        const MB: u64 = 1 << 20;
-        // RTX 3060 6 GB (~5,100 MB budget) under Series X (6,236 MB) and Series S (3,977 MB).
-        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
-        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
-        // Explicit --stream-budget always wins when below title budget.
-        assert_eq!(effective_stream_budget(3977 * MB, 2600 * MB, Some(5100 * MB)), Some((2600 * MB, true)));
-        assert_eq!(effective_stream_budget(3977 * MB, 5000 * MB, Some(5100 * MB)), None);
-        // 12 GB+ cards and unknown budgets keep console budget unchanged.
-        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(11_000 * MB)), None);
-        assert_eq!(effective_stream_budget(6236 * MB, 0, None), None);
-        // Very tight 3 GB budget floors at 1536 MB.
-        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(3000 * MB)), Some((1536 * MB, false)));
-    }
-}
-
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
@@ -1083,4 +1062,25 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::effective_stream_budget;
+
+    #[test]
+    fn small_cards_auto_scale_stream_budget_when_unset() {
+        const MB: u64 = 1 << 20;
+        // RTX 3060 6 GB (~5,100 MB budget) under Series X (6,236 MB) and Series S (3,977 MB).
+        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
+        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
+        // Explicit --stream-budget always wins when below title budget.
+        assert_eq!(effective_stream_budget(3977 * MB, 2600 * MB, Some(5100 * MB)), Some((2600 * MB, true)));
+        assert_eq!(effective_stream_budget(3977 * MB, 5000 * MB, Some(5100 * MB)), None);
+        // 12 GB+ cards and unknown budgets keep console budget unchanged.
+        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(11_000 * MB)), None);
+        assert_eq!(effective_stream_budget(6236 * MB, 0, None), None);
+        // Very tight 3 GB budget floors at 1536 MB.
+        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(3000 * MB)), Some((1536 * MB, false)));
+    }
 }

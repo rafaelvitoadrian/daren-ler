@@ -404,20 +404,34 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total installed physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys)
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
-/// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// shadows), scaled down proactively when free physical RAM is tight on
+/// 16 GB hosts to avoid Windows pagefile thrashing. Never returns less than 1,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
-    const HIGH_MS: u64 = 2_000;
+    const HIGH_MS: u64 = 2_500;
+    const CRITICAL_MS: u64 = 1_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
     if avail < 2 * GIB {
-        HIGH_MS
+        CRITICAL_MS
     } else if avail < 4 * GIB {
+        HIGH_MS
+    } else if avail < 6 * GIB {
         MODERATE_MS
     } else {
         NORMAL_MS
@@ -1323,9 +1337,79 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    // Elevate frame-critical layer threads (relay, lander, texture pump, frame
+    // pacer) above normal background workers to cut submission/pacer jitter.
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+}
+
+/// Summary of an enumerated DXGI adapter for discrete GPU selection.
+#[derive(Debug, Clone)]
+struct AdapterCandidate {
+    name: String,
+    dedicated_vram: u64,
+    software: bool,
+}
+
+/// Picks the best hardware adapter index: explicit `LARP_ADAPTER` substring
+/// match first (case-insensitive), otherwise the hardware adapter with the
+/// largest dedicated VRAM (preferring discrete GPUs like RTX 3060 over hybrid
+/// laptop iGPUs such as AMD Radeon Vega UMA).
+fn pick_adapter_index(candidates: &[AdapterCandidate], requested: Option<&str>) -> Option<usize> {
+    if let Some(needle) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle_lower = needle.to_ascii_lowercase();
+        if let Some(idx) = candidates
+            .iter()
+            .position(|c| !c.software && c.name.to_ascii_lowercase().contains(&needle_lower))
+        {
+            return Some(idx);
+        }
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.software)
+        .max_by_key(|(idx, c)| (c.dedicated_vram, std::cmp::Reverse(*idx)))
+        .map(|(idx, _)| idx)
+}
+
+/// Enumerates DXGI adapters and returns the preferred discrete hardware
+/// adapter, unless `LARP_WARP` is set or no hardware adapter is available.
+unsafe fn pick_host_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    if std::env::var_os("LARP_WARP").is_some() {
+        return None;
+    }
+    // SAFETY: caller ensures COM/DXGI creation context is valid.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let mut adapters = Vec::new();
+    let mut candidates = Vec::new();
+    let mut i = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            let software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+            candidates.push(AdapterCandidate {
+                name,
+                dedicated_vram: desc.DedicatedVideoMemory as u64,
+                software,
+            });
+            adapters.push(adapter);
+        }
+        i += 1;
+    }
+    let requested = std::env::var("LARP_ADAPTER").ok();
+    let idx = pick_adapter_index(&candidates, requested.as_deref())?;
+    let c = &candidates[idx];
+    Some((adapters.swap_remove(idx), c.name.clone(), c.dedicated_vram))
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -1449,8 +1533,25 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        let picked = pick_host_adapter();
+        let adapter_param: Option<windows::core::IUnknown> =
+            picked.as_ref().and_then(|(adapter, _, _)| adapter.cast().ok());
+        if let Some((_, ref name, vram)) = picked {
+            tracing::info!(
+                adapter = %name,
+                dedicated_vram_mb = vram >> 20,
+                "host device: selected hardware adapter"
+            );
+        }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        if let Some(ref adapter_unk) = adapter_param {
+            if let Err(e) = D3D12CreateDevice(adapter_unk, D3D_FEATURE_LEVEL_12_0, &mut device) {
+                tracing::warn!(error = %e, "host device: selected adapter failed; falling back to default DXGI adapter");
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            }
+        } else {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made.
         crate::streamline::init(&device);
@@ -7692,18 +7793,43 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
+                let total_back: usize = flights.iter().map(|f| f.back.len()).sum();
+                let mut back: Vec<Declared> = Vec::with_capacity(total_back);
+                if total_back > 8 {
+                    let mut by_shadow: std::collections::HashMap<usize, usize> =
+                        std::collections::HashMap::with_capacity(total_back);
+                    for flight in &flights {
+                        for (shadow, ranges) in &flight.back {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            match by_shadow.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    let all = &mut back[*e.get()].1;
+                                    for range in ranges {
+                                        if !all.contains(range) {
+                                            all.push(*range);
+                                        }
                                     }
                                 }
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(back.len());
+                                    back.push((shadow.clone(), ranges.clone()));
+                                }
                             }
-                            None => back.push((shadow.clone(), ranges.clone())),
+                        }
+                    }
+                } else {
+                    for flight in &flights {
+                        for (shadow, ranges) in &flight.back {
+                            match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                                Some((_, all)) => {
+                                    for range in ranges {
+                                        if !all.contains(range) {
+                                            all.push(*range);
+                                        }
+                                    }
+                                }
+                                None => back.push((shadow.clone(), ranges.clone())),
+                            }
                         }
                     }
                 }
@@ -13343,5 +13469,50 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod adapter_and_ram_tests {
+    use super::{AdapterCandidate, pick_adapter_index, ram_idle_ms};
+
+    #[test]
+    fn discrete_gpu_beats_hybrid_laptop_igpu_and_respects_override() {
+        const MIB: u64 = 1 << 20;
+        let hybrid = vec![
+            AdapterCandidate {
+                name: "AMD Radeon(TM) Graphics".into(),
+                dedicated_vram: 512 * MIB,
+                software: false,
+            },
+            AdapterCandidate {
+                name: "NVIDIA GeForce RTX 3060 Laptop GPU".into(),
+                dedicated_vram: 6020 * MIB,
+                software: false,
+            },
+            AdapterCandidate {
+                name: "Microsoft Basic Render Driver".into(),
+                dedicated_vram: 0,
+                software: true,
+            },
+        ];
+        // Default picks discrete RTX 3060 over AMD Vega iGPU
+        assert_eq!(pick_adapter_index(&hybrid, None), Some(1));
+        // Explicit LARP_ADAPTER override selects matching hardware adapter
+        assert_eq!(pick_adapter_index(&hybrid, Some("radeon")), Some(0));
+        assert_eq!(pick_adapter_index(&hybrid, Some("3060")), Some(1));
+        // Software-only list returns None so D3D12CreateDevice falls back cleanly
+        let sw_only = vec![hybrid[2].clone()];
+        assert_eq!(pick_adapter_index(&sw_only, None), None);
+    }
+
+    #[test]
+    fn ram_idle_ms_scales_proactively_for_16gb_pressure() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(ram_idle_ms(Some(1500 << 20)), 1_000);
+        assert_eq!(ram_idle_ms(Some(3 * GIB)), 2_500);
+        assert_eq!(ram_idle_ms(Some(5 * GIB)), 5_000);
+        assert_eq!(ram_idle_ms(Some(8 * GIB)), 10_000);
+        assert_eq!(ram_idle_ms(None), 10_000);
     }
 }

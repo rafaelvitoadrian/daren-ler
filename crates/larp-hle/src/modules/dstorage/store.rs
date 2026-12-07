@@ -55,9 +55,33 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
+/// Decoded bytes waiting for the writer: 256 MiB on > 20 GiB RAM hosts, 64 MiB on <= 20 GiB.
 const QUEUE_BYTES: u64 = 256 << 20;
+const SMALL_RAM_QUEUE_BYTES: u64 = 64 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+const SMALL_RAM_CAP_GB: u64 = 32;
+const SMALL_RAM_BYTES: u64 = 20 << 30;
+
+static QUEUE_LIMIT: AtomicU64 = AtomicU64::new(QUEUE_BYTES);
+
+fn queue_bytes_for(total_ram_bytes: Option<u64>) -> u64 {
+    if total_ram_bytes.is_some_and(|b| b <= SMALL_RAM_BYTES) {
+        SMALL_RAM_QUEUE_BYTES
+    } else {
+        QUEUE_BYTES
+    }
+}
+
+fn default_cap_gb_for(total_ram_bytes: Option<u64>, asked_gb: Option<u64>) -> u64 {
+    if let Some(gb) = asked_gb {
+        return gb;
+    }
+    if total_ram_bytes.is_some_and(|b| b <= SMALL_RAM_BYTES) {
+        SMALL_RAM_CAP_GB
+    } else {
+        DEFAULT_CAP_GB
+    }
+}
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -126,11 +150,12 @@ static STORE: OnceLock<Store> = OnceLock::new();
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = std::env::var("LARP_DSTORAGE_CACHE_GB")
+    let total_ram = larp_gpu::total_physical_ram();
+    let asked_gb = std::env::var("LARP_DSTORAGE_CACHE_GB")
         .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        << 30;
+        .and_then(|v| v.parse::<u64>().ok());
+    let cap = default_cap_gb_for(total_ram, asked_gb) << 30;
+    QUEUE_LIMIT.store(queue_bytes_for(total_ram), Relaxed);
     let store = Store {
         data: dir.join("data.bin"),
         cap,
@@ -145,6 +170,14 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            // Keep background cache indexing/writing below render and relay threads.
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
@@ -561,7 +594,7 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_LIMIT.load(Relaxed) {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;
@@ -643,4 +676,24 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{
+        DEFAULT_CAP_GB, QUEUE_BYTES, SMALL_RAM_CAP_GB, SMALL_RAM_QUEUE_BYTES, default_cap_gb_for,
+        queue_bytes_for,
+    };
+
+    #[test]
+    fn store_queue_and_cap_scale_for_16gb_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(queue_bytes_for(Some(15 * GIB)), SMALL_RAM_QUEUE_BYTES);
+        assert_eq!(queue_bytes_for(Some(32 * GIB)), QUEUE_BYTES);
+        assert_eq!(queue_bytes_for(None), QUEUE_BYTES);
+
+        assert_eq!(default_cap_gb_for(Some(15 * GIB), None), SMALL_RAM_CAP_GB);
+        assert_eq!(default_cap_gb_for(Some(32 * GIB), None), DEFAULT_CAP_GB);
+        assert_eq!(default_cap_gb_for(Some(15 * GIB), Some(128)), 128);
+    }
 }

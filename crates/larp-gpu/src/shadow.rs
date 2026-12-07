@@ -435,27 +435,6 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
-#[cfg(test)]
-mod small_card_tests {
-    use super::{CARD_MOST, WINDOW_MAPPED_MOST, card_most_for, window_mapped_most_for};
-
-    #[test]
-    fn small_card_caps_bar_windows_and_card_copies() {
-        const MB: u64 = 1 << 20;
-        // 6 GB RTX 3060 Laptop (~5,100 MB DXGI budget)
-        assert_eq!(window_mapped_most_for(None, Some(5100 * MB)), 1024 * MB);
-        assert_eq!(card_most_for(Some(5100 * MB)), 512 * MB);
-        // 12 GB+ card or unknown budget keeps full defaults
-        assert_eq!(window_mapped_most_for(None, Some(11_000 * MB)), WINDOW_MAPPED_MOST);
-        assert_eq!(window_mapped_most_for(None, None), WINDOW_MAPPED_MOST);
-        assert_eq!(card_most_for(Some(11_000 * MB)), CARD_MOST);
-        assert_eq!(card_most_for(None), CARD_MOST);
-        // Explicit LARP_WINDOWS_BAR_MB always wins (including 0)
-        assert_eq!(window_mapped_most_for(Some(0), Some(5100 * MB)), 0);
-        assert_eq!(window_mapped_most_for(Some(768), Some(5100 * MB)), 768 * MB);
-    }
-}
-
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -4740,4 +4719,25 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod small_card_tests {
+    use super::{CARD_MOST, WINDOW_MAPPED_MOST, card_most_for, window_mapped_most_for};
+
+    #[test]
+    fn small_card_caps_bar_windows_and_card_copies() {
+        const MB: u64 = 1 << 20;
+        // 6 GB RTX 3060 Laptop (~5,100 MB DXGI budget)
+        assert_eq!(window_mapped_most_for(None, Some(5100 * MB)), 1024 * MB);
+        assert_eq!(card_most_for(Some(5100 * MB)), 512 * MB);
+        // 12 GB+ card or unknown budget keeps full defaults
+        assert_eq!(window_mapped_most_for(None, Some(11_000 * MB)), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_most_for(None, None), WINDOW_MAPPED_MOST);
+        assert_eq!(card_most_for(Some(11_000 * MB)), CARD_MOST);
+        assert_eq!(card_most_for(None), CARD_MOST);
+        // Explicit LARP_WINDOWS_BAR_MB always wins (including 0)
+        assert_eq!(window_mapped_most_for(Some(0), Some(5100 * MB)), 0);
+        assert_eq!(window_mapped_most_for(Some(768), Some(5100 * MB)), 768 * MB);
+    }
 }

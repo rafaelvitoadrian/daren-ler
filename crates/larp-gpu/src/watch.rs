@@ -192,13 +192,48 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
-            j.ahead.push((first, last));
+        if !ahead_covers(&j.ahead, first, last) && ask_kernel(j, first, last) {
+            insert_ahead(&mut j.ahead, first, last);
         }
     }
     j.kept = !j.ahead.is_empty();
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
+}
+
+/// Inserts `[first, last)` into `ahead`, keeping the vector sorted and merging
+/// overlapping or adjacent intervals so [`ahead_covers`] can answer in O(log N)
+/// and contiguous runs coalesce into one covered span.
+fn insert_ahead(ahead: &mut Vec<(usize, usize)>, mut first: usize, mut last: usize) {
+    if first >= last {
+        return;
+    }
+    let mut pos = ahead.partition_point(|&(a, _)| a < first);
+    if pos > 0 && ahead[pos - 1].1 >= first {
+        pos -= 1;
+        first = ahead[pos].0;
+        last = last.max(ahead[pos].1);
+    }
+    let mut end = pos;
+    while end < ahead.len() && ahead[end].0 <= last {
+        last = last.max(ahead[end].1);
+        end += 1;
+    }
+    if end > pos {
+        ahead[pos] = (first, last);
+        if end > pos + 1 {
+            ahead.drain(pos + 1..end);
+        }
+    } else {
+        ahead.insert(pos, (first, last));
+    }
+}
+
+/// Returns whether a merged, sorted `ahead` list contains an interval covering
+/// `[first, last)` (`a <= first && last <= b`), in O(log N).
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    idx > 0 && ahead[idx - 1].1 >= last
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -237,7 +272,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if ask_kernel(j, first, last) {
-        j.ahead.push((first, last));
+        insert_ahead(&mut j.ahead, first, last);
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -284,9 +319,16 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+    // GetWriteWatch reports 4 KiB pages in ascending order: up to 16 consecutive
+    // hits share one 64 KiB console page, so deduplicate before BTreeMap::insert.
+    let Journal { found, written, .. } = j;
+    let mut prev = usize::MAX;
+    for &addr in &found[..count] {
+        let page = addr / PAGE;
+        if page != prev {
+            written.insert(page, now);
+            prev = page;
+        }
     }
     true
 }
@@ -299,9 +341,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -318,7 +358,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal();
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if ahead_covers(&j.ahead, first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -376,13 +416,23 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    // Split-borrow `found` and `written` to avoid allocating a temporary Vec
+    // and deduplicate consecutive 4 KiB pages falling in the same 64 KiB page.
+    let Journal { found, written, .. } = j;
+    let mut prev = usize::MAX;
+    for &addr in &found[..count] {
+        let page = addr / PAGE;
+        if page != prev {
+            written.insert(page, now);
+            prev = page;
+        }
+    }
+    for page in guarded {
+        written.insert(page, now);
     }
     Some((
         now,
-        j.written
+        written
             .range(first..last)
             .map(|(&p, &w)| (p, w))
             .collect(),
@@ -1692,5 +1742,33 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{ahead_covers, insert_ahead};
+
+    #[test]
+    fn merged_ahead_intervals_cover_in_log_n() {
+        let mut ahead = Vec::new();
+        assert!(!ahead_covers(&ahead, 10, 12));
+
+        // Insert out-of-order, adjacent, and overlapping intervals.
+        insert_ahead(&mut ahead, 30, 40);
+        insert_ahead(&mut ahead, 10, 20);
+        insert_ahead(&mut ahead, 20, 25); // touches [10, 20) -> merges to [10, 25)
+        insert_ahead(&mut ahead, 22, 32); // bridges [10, 25) and [30, 40) -> [10, 40)
+        insert_ahead(&mut ahead, 50, 60);
+        insert_ahead(&mut ahead, 55, 55); // empty ignored
+
+        assert_eq!(ahead, vec![(10, 40), (50, 60)]);
+        assert!(ahead_covers(&ahead, 10, 40));
+        assert!(ahead_covers(&ahead, 15, 35));
+        assert!(ahead_covers(&ahead, 50, 60));
+        assert!(!ahead_covers(&ahead, 9, 40));
+        assert!(!ahead_covers(&ahead, 10, 41));
+        assert!(!ahead_covers(&ahead, 40, 50));
+        assert!(!ahead_covers(&ahead, 35, 55));
     }
 }
