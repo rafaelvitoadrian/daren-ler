@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -164,10 +164,16 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free flag set while holding `dirty` whenever a range is queued,
+    /// allowing [`card_dirty`] to skip clean shadows without taking any mutex.
+    has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// Smallest send number still in `sent`, or `u64::MAX` when `sent` is empty.
+    /// Allows [`card_dirty`] to skip `sent` pruning when no entry is expired.
+    sent_oldest: AtomicU64,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -446,6 +452,14 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Whether `card_dirty` needs to lock a shadow's `dirty` / `sent` mutexes:
+/// true only if dirty CPU ranges are queued or an entry in `sent` has expired
+/// (`sent_oldest <= fetched`). Clean shadows with no expired sends skip both locks.
+#[inline]
+const fn should_visit_card_dirty(has_dirty: bool, sent_oldest: u64, fetched: u64) -> bool {
+    has_dirty || sent_oldest <= fetched
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,18 +468,27 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
-            })
-            .unwrap_or_default();
+        let Some(c) = shadow.card.as_ref() else {
+            return true;
+        };
+        if !should_visit_card_dirty(
+            c.has_dirty.load(Ordering::Acquire),
+            c.sent_oldest.load(Ordering::Acquire),
+            fetched,
+        ) {
+            return true;
+        }
+        let ranges = {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let ranges = std::mem::take(&mut *dirty);
+            c.has_dirty.store(false, Ordering::Release);
+            let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+            sent.retain(|s| s.2 > fetched);
+            sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+            let oldest = sent.iter().map(|s| s.2).min().unwrap_or(u64::MAX);
+            c.sent_oldest.store(oldest, Ordering::Release);
+            ranges
+        };
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
@@ -476,6 +499,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
@@ -2994,6 +3020,7 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        card.has_dirty.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -4497,7 +4524,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
+                sent_oldest: AtomicU64::new(u64::MAX),
                 size,
             };
             (on_card, Some(card))
@@ -4723,7 +4752,10 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod small_card_tests {
-    use super::{CARD_MOST, WINDOW_MAPPED_MOST, card_most_for, window_mapped_most_for};
+    use super::{
+        CARD_MOST, WINDOW_MAPPED_MOST, card_most_for, joined, should_visit_card_dirty,
+        window_mapped_most_for,
+    };
 
     #[test]
     fn small_card_caps_bar_windows_and_card_copies() {
@@ -4739,5 +4771,22 @@ mod small_card_tests {
         // Explicit LARP_WINDOWS_BAR_MB always wins (including 0)
         assert_eq!(window_mapped_most_for(Some(0), Some(5100 * MB)), 0);
         assert_eq!(window_mapped_most_for(Some(768), Some(5100 * MB)), 768 * MB);
+    }
+
+    #[test]
+    fn card_dirty_fast_path_and_joined() {
+        // Clean shadow with no pending sent entries skips locks completely
+        assert!(!should_visit_card_dirty(false, u64::MAX, 100));
+        // Clean shadow whose oldest sent entry has not expired skips locks
+        assert!(!should_visit_card_dirty(false, 101, 100));
+        // Clean shadow with an expired sent entry (including sent_as=0) must visit to prune
+        assert!(should_visit_card_dirty(false, 100, 100));
+        assert!(should_visit_card_dirty(false, 0, 0));
+        // Dirty shadow always visits
+        assert!(should_visit_card_dirty(true, u64::MAX, 0));
+
+        assert_eq!(joined(vec![]), vec![]);
+        assert_eq!(joined(vec![(16, 32)]), vec![(16, 32)]);
+        assert_eq!(joined(vec![(32, 64), (0, 16), (16, 32), (80, 96)]), vec![(0, 64), (80, 96)]);
     }
 }

@@ -19,14 +19,14 @@ developer or publisher.
   - 32 MiB D3D12MA texture pool blocks instead of 64 MiB (`texheap.rs`), halving pool fragmentation slack.
   - `D3D12_RESIDENCY_PRIORITY_HIGH` on Render Target / Depth Stencil heaps (`d3d12ma/shim.cpp`).
   - 1,024 MiB BAR mapped-window cap (`LARP_WINDOWS_BAR_MB`) & 512 MiB card copy cap (`shadow.rs`).
-  - Automatic small-card `stream_budget` scaling when `--stream-budget` is unset (`pager.rs`) + 320 MiB RT position pool (`rt.rs`).
+  - Automatic small-card `stream_budget` scaling (~3,244 MB on RTX 3060 6GB with 100% FULL texture detail matching stock `larp`) when `--stream-budget` is unset (`pager.rs`) + 320 MiB RT position pool (`rt.rs`).
 - **8C/16T CPU & 16 GB RAM Optimization**:
   - Discrete GPU DXGI adapter selection preferring RTX 3060 over hybrid laptop iGPUs (`host.rs`, `LARP_ADAPTER` override).
   - `THREAD_PRIORITY_ABOVE_NORMAL` on frame-critical threads (`larp-relay`, `larp-land`, `larp-textures`, `larp-frame-pacer`).
   - `THREAD_PRIORITY_BELOW_NORMAL` + RAM/core-aware caps on background workers: 4 DirectStorage workers (`LARP_DSTORAGE_WORKERS`), 5 pipeline compile workers (`LARP_PIPELINE_WORKERS`), 6 subrender recording workers (`LARP_SUBRENDER_WORKERS`).
   - 64 MiB DirectStorage cache RAM write queue & 32 GiB default disk cap on `<= 20 GiB` RAM systems (100% `FORMAT=1` compatible with existing `larp` caches!).
-  - Proactive RAM shadow trimming (`1 s / 2.5 s / 5 s / 10 s`), O(log N) merged write-watch interval lookups with 16x fewer `BTreeMap` inserts & zero per-call `Vec` alloc (`watch.rs`), and O(1) `HashMap` shadow merge in `relay_land()` (`host.rs`).
-- **One-Click RTX 3060 Launcher**: `rtx3060-6gb.cmd` + pre-tuned `options.ini` (`1920x1080`, `60 FPS`, `stream_budget = 2600`).
+  - Proactive RAM shadow trimming (`1 s / 2.5 s / 5 s / 10 s`), lock-free atomic fast path in `card_dirty()` (`shadow.rs`), O(log N) stale-entry pruning in `finals::refresh()` (`finals.rs`), O(log N) merged write-watch interval lookups with 16x fewer `BTreeMap` inserts & zero per-call `Vec` alloc (`watch.rs`), and O(1) `HashMap` shadow merge in `relay_land()` (`host.rs`).
+- **One-Click RTX 3060 Launcher**: `rtx3060-6gb.cmd` + pre-tuned `options.ini` (`1920x1080`, `60 FPS`, `stream_budget = default`, 100% full textures & shaders identical to `larp`).
 
 ## Credits
 

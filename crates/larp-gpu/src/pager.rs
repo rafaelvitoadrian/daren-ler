@@ -188,9 +188,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's leaves the title's.
 /// Effective pool stream budget in bytes when the title's console budget is `own`,
 /// the player asked for `asked` (0: unset), and the host card reports `card_budget`.
-/// On small VRAM cards (< 7.5 GiB) with no explicit `--stream-budget`, automatically
-/// leaves ~2 GiB for render targets, RTAS, fed heap, and DLSS/FSR3 (clamped to
-/// `[1536 MiB, own]`) so 6 GB cards do not overflow into Windows shared RAM paging.
+/// On small VRAM cards (< 7.5 GiB) with no explicit `--stream-budget`, reserves
+/// 1,856 MiB for render targets, RTAS, fed heap, and DLSS/FSR3 (clamped to
+/// `[1536 MiB, own]`), giving ~3,244 MiB on a 6 GB RTX 3060 (~5,100 MiB DXGI budget)
+/// so full-detail textures stream cleanly without thrashing or spilling into WDDM paging.
 fn effective_stream_budget(own: u64, asked: u64, card_budget: Option<u64>) -> Option<(u64, bool)> {
     if own == 0 {
         return None;
@@ -203,7 +204,7 @@ fn effective_stream_budget(own: u64, asked: u64, card_budget: Option<u64>) -> Op
     if !crate::cardmem::is_small_card_budget(card) {
         return None;
     }
-    const RESERVE: u64 = 2048 << 20;
+    const RESERVE: u64 = 1856 << 20;
     const FLOOR: u64 = 1536 << 20;
     let auto = card.saturating_sub(RESERVE).clamp(FLOOR, own) & !0xFFFF;
     (auto < own).then_some((auto, false))
@@ -1072,8 +1073,8 @@ mod budget_tests {
     fn small_cards_auto_scale_stream_budget_when_unset() {
         const MB: u64 = 1 << 20;
         // RTX 3060 6 GB (~5,100 MB budget) under Series X (6,236 MB) and Series S (3,977 MB).
-        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
-        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(5100 * MB)), Some((3052 * MB, false)));
+        assert_eq!(effective_stream_budget(6236 * MB, 0, Some(5100 * MB)), Some((3244 * MB, false)));
+        assert_eq!(effective_stream_budget(3977 * MB, 0, Some(5100 * MB)), Some((3244 * MB, false)));
         // Explicit --stream-budget always wins when below title budget.
         assert_eq!(effective_stream_budget(3977 * MB, 2600 * MB, Some(5100 * MB)), Some((2600 * MB, true)));
         assert_eq!(effective_stream_budget(3977 * MB, 5000 * MB, Some(5100 * MB)), None);

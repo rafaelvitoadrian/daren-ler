@@ -41,9 +41,10 @@ $bindings = Join-Path $here 'bindings.ini'
 if (Test-Path $bindings) { $env:LARP_MNK_BINDINGS = $bindings }
 
 # RTX 3060 6GB Laptop + 16 GB RAM + 8C/16T one-click preset (`rtx3060-6gb.cmd`):
-# DLSS Performance (0.5) + FSR 2x Frame Generation (when bin\dlss / bin\fsr are present),
-# Reflex Boost, 1-level texture mip drop (saves ~75% nearest texture VRAM), and tuned worker caps.
-# Use series-s.cmd instead if you want to adjust upscaler / frame gen / texture detail live in F10.
+# Keeps 100% FULL texture detail and all 85 replacement shaders identical to stock larp,
+# while enabling DLSS Performance (0.5) + FSR 2x Frame Generation (when bin\dlss / bin\fsr
+# are present), Reflex Boost, and tuned 6/4/5 worker caps. Stream budget uses options.ini
+# (`default` auto-scales to ~3,244 MB on RTX 3060 6GB so textures stay crisp without paging).
 $streamBudget = $opt['stream_budget']
 if ($Rtx3060) {
     $hasDlss = Test-Path -LiteralPath (Join-Path $bin 'dlss\nvngx_dlss.dll')
@@ -61,11 +62,9 @@ if ($Rtx3060) {
         $env:LARP_FRAME_GENERATION = '2x'
     }
     $env:LARP_REFLEX = 'boost'
-    $env:LARP_TEXTURE_DETAIL = '1'
     $env:LARP_SUBRENDER_WORKERS = '6'
     $env:LARP_DSTORAGE_WORKERS = '4'
     $env:LARP_PIPELINE_WORKERS = '5'
-    if ($streamBudget -eq 'default') { $streamBudget = '2600' }
 }
 
 $logs = Join-Path $here 'logs'
@@ -82,7 +81,7 @@ Write-Host "options.ini: $($opt['frame_rate']) frames a second, output size $($o
 if ($Rtx3060) {
     $up = if ($env:LARP_UPSCALER) { "$($env:LARP_UPSCALER) scale $($env:LARP_UPSCALER_SCALE)" } else { 'title default (run configure.cmd to fetch DLSS/FSR)' }
     $fg = if ($env:LARP_FRAME_GENERATION) { "$($env:LARP_FRAME_GENERATOR) $($env:LARP_FRAME_GENERATION)" } else { 'off' }
-    Write-Host "rtx3060 preset: upscaler=$up, framegen=$fg, reflex=$($env:LARP_REFLEX), texture_detail=-1 level, workers=6/4/5"
+    Write-Host "rtx3060 preset: upscaler=$up, framegen=$fg, reflex=$($env:LARP_REFLEX), texture_detail=full (same as larp), workers=6/4/5"
 }
 if ($absent.Count) { Write-Host "not in bin\: $($absent -join ', ') (the game runs without; configure.cmd downloads them)" }
 Write-Host "log:  $log"

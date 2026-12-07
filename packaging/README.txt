@@ -9,16 +9,17 @@ Darner White-Box RTX 3060 Edition (release build, Fat LTO + AVX2 x86-64-v3) for 
                    card it also puts the driver setting the game needs (below) into the
                    driver's profile for bin\larp.exe, asking for administrator rights once.
 2. rtx3060-6gb.cmd RECOMMENDED for RTX 3060 6GB Laptop + 16 GB RAM + Ryzen 7 5800H (8C/16T):
-                   starts as Xbox Series S with 2600 MB stream budget, DLSS Performance (0.5),
-                   FSR 2x Frame Generation (when bin\dlss and bin\fsr are present), Reflex Boost,
-                   1-level texture mip drop (~75% less nearest texture VRAM), and tuned worker caps.
+                   starts as Xbox Series S with 100% FULL texture detail and all 85 shaders
+                   identical to larp, auto small-card stream budget (~3244 MB), DLSS Performance
+                   (0.5), FSR 2x Frame Generation (when bin\dlss and bin\fsr are present),
+                   Reflex Boost, and tuned 6/4/5 worker caps.
    series-s.cmd    starts as Xbox Series S with all automatic small-card VRAM/CPU/RAM engine
                    optimizations active, while leaving F10 upscaler/FG/texture controls adjustable.
    series-x.cmd    the same, as an Xbox Series X.
                    Any launcher keeps the intro video with -Intro: rtx3060-6gb.cmd -Intro
 
 options.ini        the game's folder, the frame-rate cap, the output size, the game's budget for
-                   streamed textures (pre-tuned to 2600 MB for 6 GB cards) and the add-ons you
+                   streamed textures (`default` auto-scales to ~3244 MB on RTX 3060 6GB) and the add-ons you
                    own (the Ultimate Edition, the Vice City Pack); read at each launch, the file
                    explains each line and every line can be changed by hand.
 

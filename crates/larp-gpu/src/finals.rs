@@ -379,6 +379,33 @@ pub(crate) enum Path {
 /// in order, for the caller to bring up to date as before, and what `copy`
 /// returned in all. `None` if no final range meets `[from, to)`: nothing
 /// was done.
+/// Removes entries in `h` whose start lies in `[from, to)` and are no longer
+/// present in `finals` (sorted by `start`) at the same generation, in
+/// O(log |h| + k log |finals|) instead of scanning the entire `BTreeMap`.
+/// Allocates nothing in the common case where no entries are stale.
+fn prune_stale_held(
+    h: &mut BTreeMap<usize, (u64, Vec<(usize, usize)>)>,
+    from: usize,
+    to: usize,
+    finals: &[Arc<Final>],
+) {
+    if from >= to {
+        return;
+    }
+    let mut stale: Vec<usize> = Vec::new();
+    for (&start, &(generation, _)) in h.range(from..to) {
+        let keep = finals
+            .binary_search_by_key(&start, |f| f.start)
+            .is_ok_and(|idx| finals[idx].generation == generation);
+        if !keep {
+            stale.push(start);
+        }
+    }
+    for start in stale {
+        h.remove(&start);
+    }
+}
+
 pub(crate) fn refresh(
     held: &Held,
     from: usize,
@@ -402,10 +429,7 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        prune_stale_held(&mut h, from, to, &finals);
         let mut at = from;
         for f in &finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
@@ -786,4 +810,42 @@ pub(crate) mod check {
 pub(crate) fn report(frames: f64) {
     crate::streamed::report(frames);
     crate::wcheap::report(frames);
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::{BTreeMap, Class, Final, prune_stale_held};
+    use std::sync::Arc;
+
+    fn make_final(start: usize, end: usize, generation: u64) -> Arc<Final> {
+        Arc::new(Final {
+            start,
+            end,
+            generation,
+            class: Class::Streamed,
+            origin: start,
+            #[cfg(feature = "diagnostics")]
+            how: "test",
+            #[cfg(feature = "diagnostics")]
+            chain: [0; crate::writers::DEPTH],
+            #[cfg(feature = "diagnostics")]
+            check: super::check::State::new(),
+        })
+    }
+
+    #[test]
+    fn prune_stale_held_removes_only_outdated_entries_in_range() {
+        let mut held: BTreeMap<usize, (u64, Vec<(usize, usize)>)> = BTreeMap::new();
+        held.insert(0x1000, (1, vec![(0x1000, 0x2000)])); // before range -> kept
+        held.insert(0x2000, (2, vec![(0x2000, 0x3000)])); // in range, matching gen -> kept
+        held.insert(0x3000, (3, vec![(0x3000, 0x4000)])); // in range, stale gen -> removed
+        held.insert(0x4000, (4, vec![(0x4000, 0x5000)])); // in range, missing from finals -> removed
+        held.insert(0x6000, (5, vec![(0x6000, 0x7000)])); // at/after `to` -> kept
+
+        let finals = vec![make_final(0x2000, 0x3000, 2), make_final(0x3000, 0x4000, 99)];
+        prune_stale_held(&mut held, 0x2000, 0x6000, &finals);
+
+        let keys: Vec<usize> = held.keys().copied().collect();
+        assert_eq!(keys, vec![0x1000, 0x2000, 0x6000]);
+    }
 }
