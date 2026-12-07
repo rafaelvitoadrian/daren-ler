@@ -7,7 +7,7 @@
 # shader cache, the game's saves and settings, and the log stay there too: cache\, data\,
 # logs\play.log (written anew at each launch). Nothing is asked and nothing is downloaded here: DLSS's, Streamline's and FSR's
 # libraries are configure.cmd's to fetch, and the game starts without those that are not there.
-param([switch]$Intro, [switch]$SeriesS)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Rtx3060)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -40,17 +40,50 @@ if ($owned.Count) { $env:LARP_OWNED = ($owned | ForEach-Object { $Addons[$_].id 
 $bindings = Join-Path $here 'bindings.ini'
 if (Test-Path $bindings) { $env:LARP_MNK_BINDINGS = $bindings }
 
+# RTX 3060 6GB Laptop + 16 GB RAM + 8C/16T one-click preset (`rtx3060-6gb.cmd`):
+# DLSS Performance (0.5) + FSR 2x Frame Generation (when bin\dlss / bin\fsr are present),
+# Reflex Boost, 1-level texture mip drop (saves ~75% nearest texture VRAM), and tuned worker caps.
+# Use series-s.cmd instead if you want to adjust upscaler / frame gen / texture detail live in F10.
+$streamBudget = $opt['stream_budget']
+if ($Rtx3060) {
+    $hasDlss = Test-Path -LiteralPath (Join-Path $bin 'dlss\nvngx_dlss.dll')
+    $hasFsrUp = Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_upscaler_dx12.dll')
+    $hasFsrFg = Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_framegeneration_dx12.dll')
+    if ($hasDlss) {
+        $env:LARP_UPSCALER = 'dlss'
+        $env:LARP_UPSCALER_SCALE = '0.5'
+    } elseif ($hasFsrUp) {
+        $env:LARP_UPSCALER = 'fsr'
+        $env:LARP_UPSCALER_SCALE = '0.5'
+    }
+    if ($hasFsrFg -and $env:LARP_UPSCALER) {
+        $env:LARP_FRAME_GENERATOR = 'fsr'
+        $env:LARP_FRAME_GENERATION = '2x'
+    }
+    $env:LARP_REFLEX = 'boost'
+    $env:LARP_TEXTURE_DETAIL = '1'
+    $env:LARP_SUBRENDER_WORKERS = '6'
+    $env:LARP_DSTORAGE_WORKERS = '4'
+    $env:LARP_PIPELINE_WORKERS = '5'
+    if ($streamBudget -eq 'default') { $streamBudget = '2600' }
+}
+
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }
-if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
+if ($streamBudget -ne 'default') { $args_ += @('--stream-budget', $streamBudget) }
 $args_ += '--'
 if (-not $Intro) { $args_ += '-skipToIIS' }
-Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
-Write-Host "options.ini: $($opt['frame_rate']) frames a second, output size $($opt['resolution']), stream budget $($opt['stream_budget']), add-ons owned: $(if ($owned.Count) { $owned -join ', ' } else { 'none' })"
+Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })$(if ($Rtx3060) { ' [RTX 3060 6GB preset]' })"
+Write-Host "options.ini: $($opt['frame_rate']) frames a second, output size $($opt['resolution']), stream budget $streamBudget, add-ons owned: $(if ($owned.Count) { $owned -join ', ' } else { 'none' })"
+if ($Rtx3060) {
+    $up = if ($env:LARP_UPSCALER) { "$($env:LARP_UPSCALER) scale $($env:LARP_UPSCALER_SCALE)" } else { 'title default (run configure.cmd to fetch DLSS/FSR)' }
+    $fg = if ($env:LARP_FRAME_GENERATION) { "$($env:LARP_FRAME_GENERATOR) $($env:LARP_FRAME_GENERATION)" } else { 'off' }
+    Write-Host "rtx3060 preset: upscaler=$up, framegen=$fg, reflex=$($env:LARP_REFLEX), texture_detail=-1 level, workers=6/4/5"
+}
 if ($absent.Count) { Write-Host "not in bin\: $($absent -join ', ') (the game runs without; configure.cmd downloads them)" }
 Write-Host "log:  $log"
 $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `

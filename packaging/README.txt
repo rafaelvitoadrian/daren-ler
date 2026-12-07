@@ -1,19 +1,24 @@
-larp (release build) for GTA VI, Xbox Series files.
+Darner White-Box RTX 3060 Edition (release build, Fat LTO + AVX2 x86-64-v3) for GTA VI, Xbox Series files.
 
 1. configure.cmd   once: asks for the game's folder (the one with game_scarlett_master.exe),
-                   the output size and the add-ons you own, and offers to download DLSS,
-                   Streamline and FSR (below). Run it again to change the size or the add-ons
-                   (Enter keeps each) or to download what was left out; the folder is asked for
-                   only while none is set (configure.cmd -GameDir D:\GTA6 names another).
+                   the output size (pre-tuned to 1920x1080) and the add-ons you own, and offers
+                   to download DLSS, Streamline and FSR (below). Run it again to change the size
+                   or the add-ons (Enter keeps each) or to download what was left out; the folder
+                   is asked for only while none is set (configure.cmd -GameDir D:\GTA6 names another).
                    The folder, the size and the add-ons go into options.ini. On an NVIDIA
                    card it also puts the driver setting the game needs (below) into the
                    driver's profile for bin\larp.exe, asking for administrator rights once.
-2. series-x.cmd    starts the game; it sees an Xbox Series X.
-   series-s.cmd    the same, as an Xbox Series S.
-                   Either keeps the intro video with -Intro: series-x.cmd -Intro
+2. rtx3060-6gb.cmd RECOMMENDED for RTX 3060 6GB Laptop + 16 GB RAM + Ryzen 7 5800H (8C/16T):
+                   starts as Xbox Series S with 2600 MB stream budget, DLSS Performance (0.5),
+                   FSR 2x Frame Generation (when bin\dlss and bin\fsr are present), Reflex Boost,
+                   1-level texture mip drop (~75% less nearest texture VRAM), and tuned worker caps.
+   series-s.cmd    starts as Xbox Series S with all automatic small-card VRAM/CPU/RAM engine
+                   optimizations active, while leaving F10 upscaler/FG/texture controls adjustable.
+   series-x.cmd    the same, as an Xbox Series X.
+                   Any launcher keeps the intro video with -Intro: rtx3060-6gb.cmd -Intro
 
 options.ini        the game's folder, the frame-rate cap, the output size, the game's budget for
-                   streamed textures (lower it for a card whose memory fills) and the add-ons you
+                   streamed textures (pre-tuned to 2600 MB for 6 GB cards) and the add-ons you
                    own (the Ultimate Edition, the Vice City Pack); read at each launch, the file
                    explains each line and every line can be changed by hand.
 

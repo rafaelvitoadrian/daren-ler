@@ -103,4 +103,4 @@ if ($LASTEXITCODE -eq 2) {
 }
 
 Write-Host ''
-Write-Host 'now start series-x.cmd or series-s.cmd'
+Write-Host 'now start rtx3060-6gb.cmd (RTX 3060 6GB preset), series-s.cmd, or series-x.cmd'

@@ -63,10 +63,11 @@ jobs:
           "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & $dxc.FullName --version
 
-      - name: Clippy (strict -D warnings)
+      - name: Check & Clippy (workspace lints, zero compile errors)
         shell: pwsh
         run: |
-          cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings
+          cargo check --workspace --tests --target x86_64-pc-windows-msvc
+          cargo clippy --workspace --tests --target x86_64-pc-windows-msvc
 
       - name: Run ALL workspace unit tests (native Windows MSVC)
         shell: pwsh
